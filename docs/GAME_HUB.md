@@ -6,7 +6,7 @@
 > lobby, peer relay and on-chain settlement. The Nightspire picks the hub and
 > embeds the client.
 >
-> Pinned revision: `76f0fb8c646e7030c43d2f0a89dd4743445c173b`
+> Pinned revision: `e2034533c9aa7ad9d455b967a42e682028dac8ae`
 > (`CHIA_GAMING_COMMIT` in `src/lib/gameHub.ts`). Our hub and our client
 > build must both run it, or referee hashes differ and channels can't open.
 
@@ -44,25 +44,19 @@ hubs with a Discord path are selectable; Discord blocks every other origin.
 
 ## Running a hub
 
-```bash
-git clone https://github.com/Chia-Network/chia-gaming && cd chia-gaming
-git checkout 76f0fb8c646e7030c43d2f0a89dd4743445c173b
-# follow upstream DEVELOPMENT.md to build hub/hub-service and hub/hub-frontend
-node hub/hub-service/dist/index-rollup.cjs --self https://hub.awizard.dev --dir hub/hub-frontend/dist
-```
-
-Put it behind TLS. The hub never sees keys and never signs; it only matches
-players and relays frames.
+See `hub/README.md`. Railway, with `hub/Dockerfile` and `hub/railway.json`, is
+the recommended host. The image takes `hub.tgz` from the same release the
+site uses for `/games`, so the hub and the client always match.
 
 ## Building the client and hub
 
-We don't run the stock client: `game-client/` carries one patch against the
+We don't run the stock client: `game-client/` carries three patches against the
 pinned commit, and `game-client/build.sh` applies it and runs upstream's
 deploy build (WASM, player app, hub):
 
 ```bash
 cd game-client
-./build.sh            # clone at 76f0fb8c, apply patches/, run tools/build-deploy.sh
+./build.sh            # clone at e2034533, apply patches/, run tools/build-deploy.sh
 ```
 
 It refuses to build if its commit differs from `CHIA_GAMING_COMMIT` in
@@ -108,6 +102,11 @@ app's own `index.html`. Check it with `npm run build` and a static server
 over `dist/`, which is how Vercel serves it.
 
 ## The client patches (`game-client/patches/`)
+
+> **Since `e2034533` (2026-12-03):** upstream now supports hubs under a path
+> itself, so item 1 below is history and no longer in `patches/`. The patches
+> are now `0001` (our hub as the suggested hub, and the `?hub=` prefill of item
+> 2), `0002` (item 3, unchanged) and `0003` (Arcane Battle, see below).
 
 1. **Hubs under a path.** The stock client treats a hub as a bare origin
    (lobby at `/`, `/ws/hub` and `/ws/game` at the root), which can't work
@@ -156,6 +155,23 @@ candidate for an upstream PR to Chia-Network/chia-gaming.
 Still open for Discord: the client's WalletConnect relay needs the same
 treatment `index.html` gives The Nightspire (a `/walletconnect` mapping and a
 WebSocket rewrite in the client's own page).
+
+## Arcane Battle (`0003`)
+
+Our own game, added to the client as a chia-gaming game package: validators,
+handlers and factory in Rue under `puzzles/games/battle`, UI and tests under
+`games/battle`, registered in `games/registry.json`. A round is commit,
+respond, reveal: one player locks in a secret move, the other answers in the
+open, the first reveals, and the roles swap. Eight moves, a fixed damage
+table, 100 HP each, up to 20 rounds; the winner takes both stakes.
+
+It replaces the Chialisp validators in `arcane-battle-protocol`, which were
+written for the referee upstream has since removed.
+
+Checked: 9 Rust tests through the real handlers and validators (full battles,
+knockouts, double KO, round cap, all 64 damage cells, illegal moves and false
+endings slashed), 15 UI tests, and a full two-player battle in the WASM client
+against the local simulator and hub. It has not been audited.
 
 ## Discord Developer Portal URL mappings
 

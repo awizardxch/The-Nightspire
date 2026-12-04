@@ -1,0 +1,2761 @@
+From: awizardxch
+Subject: [PATCH] Arcane Battle: a commit, respond, reveal duel as a game package
+
+Eight moves, a fixed damage table, 100 HP each, up to 20 rounds. Validators,
+handlers and factory in Rue (puzzles/games/battle); UI and tests in
+games/battle. Registered as a production game.
+---
+diff --git a/front-end/src/generated/gamePackages.ts b/front-end/src/generated/gamePackages.ts
+index 660fe6e8..ed660473 100644
+--- a/front-end/src/generated/gamePackages.ts
++++ b/front-end/src/generated/gamePackages.ts
+@@ -12,13 +12,18 @@ import handProposal2 from '../../../games/krunk/ui/handProposal';
+ import { HandProposalForm as HandProposalForm2 } from '../../../games/krunk/ui/handProposalForm';
+ import { play as play2 } from '../../../games/krunk/ui/play';
+ const pkg2 = defineGamePackage(handProposal2, HandProposalForm2, play2);
++import handProposal3 from '../../../games/battle/ui/handProposal';
++import { HandProposalForm as HandProposalForm3 } from '../../../games/battle/ui/handProposalForm';
++import { play as play3 } from '../../../games/battle/ui/play';
++const pkg3 = defineGamePackage(handProposal3, HandProposalForm3, play3);
+ 
+-export const PRODUCTION_PACKAGE_KEYS = ['calpoker', 'spacepoker', 'krunk'] as const;
++export const PRODUCTION_PACKAGE_KEYS = ['calpoker', 'spacepoker', 'krunk', 'battle'] as const;
+ export type CatalogGameType = (typeof PRODUCTION_PACKAGE_KEYS)[number];
+ export const GENERATED_GAME_PACKAGES_BY_KEY = {
+   calpoker: pkg0,
+   spacepoker: pkg1,
+   krunk: pkg2,
++  battle: pkg3,
+ } as const;
+ export const GENERATED_GAME_PACKAGES = Object.values(GENERATED_GAME_PACKAGES_BY_KEY);
+ export {
+diff --git a/front-end/src/generated/gamePresets.ts b/front-end/src/generated/gamePresets.ts
+index 28af0b27..6a7bc1e8 100644
+--- a/front-end/src/generated/gamePresets.ts
++++ b/front-end/src/generated/gamePresets.ts
+@@ -1,5 +1,5 @@
+ // Generated from games/registry.json. Do not edit.
+-export const PRODUCTION_PACKAGE_KEYS = ['calpoker', 'spacepoker', 'krunk'] as const;
++export const PRODUCTION_PACKAGE_KEYS = ['calpoker', 'spacepoker', 'krunk', 'battle'] as const;
+ export type CatalogGameType = (typeof PRODUCTION_PACKAGE_KEYS)[number];
+ export const CORE_PRESET_FILES = [
+   'clsp/unroll/unroll_puzzle_state_channel_unrolling.clvm.bin',
+@@ -9,6 +9,7 @@ export const GAME_PRESET_FILES = [
+   'games/calpoker/clsp/factory_prepared.clvm.bin',
+   'games/spacepoker/clsp/factory_prepared.clvm.bin',
+   'games/krunk/clsp/factory_prepared.clvm.bin',
++  'games/battle/clsp/factory_prepared.clvm.bin',
+ ] as const;
+ export const PRESET_FILES = [...CORE_PRESET_FILES, ...GAME_PRESET_FILES];
+ export const DEBUG_PRESET_FILES = [...CORE_PRESET_FILES, ...GAME_PRESET_FILES].map((file) =>
+diff --git a/games/battle/rust/mod.rs b/games/battle/rust/mod.rs
+new file mode 100644
+index 00000000..192cb697
+--- /dev/null
++++ b/games/battle/rust/mod.rs
+@@ -0,0 +1,2 @@
++#[cfg(test)]
++pub mod tests;
+diff --git a/games/battle/rust/tests/mod.rs b/games/battle/rust/tests/mod.rs
+new file mode 100644
+index 00000000..30606182
+--- /dev/null
++++ b/games/battle/rust/tests/mod.rs
+@@ -0,0 +1,5 @@
++pub mod play;
++
++pub fn test_funs() -> Vec<(&'static str, &'static (dyn Fn() + Send + Sync))> {
++    play::test_funs()
++}
+diff --git a/games/battle/rust/tests/play.rs b/games/battle/rust/tests/play.rs
+new file mode 100644
+index 00000000..5098717e
+--- /dev/null
++++ b/games/battle/rust/tests/play.rs
+@@ -0,0 +1,900 @@
++//! Arcane Battle through its factory, handlers and validators, against a copy of the rules that
++//! is written out here in decimal, so a wrong cell in the puzzle's damage table fails.
++
++use crate::common::load_clvm::read_hex_puzzle;
++use crate::common::types::{AllocEncoder, Sha256Input};
++use crate::utils::proper_list;
++
++use clvm_traits::ToClvm;
++use clvmr::allocator::{NodePtr, SExp};
++
++const STAKE: i64 = 500;
++const AMOUNT: i64 = STAKE * 2;
++const START_HP: i64 = 100;
++const MAX_ROUNDS: i64 = 20;
++
++const SCRATCH: u8 = 0;
++const EMBER: u8 = 1;
++const BUBBLE: u8 = 2;
++const VINE: u8 = 3;
++const THUNDER: u8 = 4;
++const SHADOW: u8 = 5;
++const BLIZZARD: u8 = 6;
++const SHIELD: u8 = 7;
++
++/// The damage of each move (row) against each move (column).
++const DAMAGE: [[i64; 8]; 8] = [
++    [10, 8, 10, 8, 10, 8, 10, 0],
++    [20, 10, 8, 25, 10, 10, 25, 0],
++    [15, 25, 10, 8, 20, 10, 8, 0],
++    [15, 8, 20, 10, 10, 12, 20, 0],
++    [18, 10, 25, 10, 10, 10, 10, 0],
++    [20, 10, 10, 12, 10, 10, 10, 0],
++    [15, 25, 8, 20, 10, 10, 10, 0],
++    [0, 0, 0, 0, 0, 0, 0, 0],
++];
++
++struct Outcome {
++    hp_committer: i64,
++    hp_responder: i64,
++    ended: bool,
++    responder_share: i64,
++}
++
++fn resolve(
++    hp_committer: i64,
++    hp_responder: i64,
++    round: i64,
++    committer_move: u8,
++    responder_move: u8,
++) -> Outcome {
++    let hp_committer =
++        (hp_committer - DAMAGE[responder_move as usize][committer_move as usize]).max(0);
++    let hp_responder =
++        (hp_responder - DAMAGE[committer_move as usize][responder_move as usize]).max(0);
++    let last_round = round >= MAX_ROUNDS;
++    let responder_share = match (hp_committer == 0, hp_responder == 0) {
++        (true, true) => AMOUNT / 2,
++        (true, false) => AMOUNT,
++        (false, true) => 0,
++        (false, false) if last_round => match hp_responder.cmp(&hp_committer) {
++            std::cmp::Ordering::Greater => AMOUNT,
++            std::cmp::Ordering::Less => 0,
++            std::cmp::Ordering::Equal => AMOUNT / 2,
++        },
++        (false, false) => 0,
++    };
++    Outcome {
++        hp_committer,
++        hp_responder,
++        ended: hp_committer == 0 || hp_responder == 0 || last_round,
++        responder_share,
++    }
++}
++
++fn run(allocator: &mut AllocEncoder, program: NodePtr, args: NodePtr) -> Result<NodePtr, String> {
++    crate::clvm_execution::run_clvm(allocator.allocator(), program, args, 0)
++        .map(|reduction| reduction.1)
++        .map_err(|error| format!("{error:?}"))
++}
++
++fn atom(allocator: &mut AllocEncoder, bytes: &[u8]) -> NodePtr {
++    allocator.allocator().new_atom(bytes).unwrap()
++}
++
++fn int(allocator: &mut AllocEncoder, value: i64) -> NodePtr {
++    value.to_clvm(allocator).unwrap()
++}
++
++fn list(allocator: &mut AllocEncoder, items: &[NodePtr]) -> NodePtr {
++    let mut tail = NodePtr::NIL;
++    for item in items.iter().rev() {
++        tail = allocator.allocator().new_pair(*item, tail).unwrap();
++    }
++    tail
++}
++
++fn bytes_from_node(allocator: &mut AllocEncoder, node: NodePtr) -> Vec<u8> {
++    match allocator.allocator().sexp(node) {
++        SExp::Atom => allocator.allocator().atom(node).as_ref().to_vec(),
++        SExp::Pair(..) => panic!("expected an atom"),
++    }
++}
++
++fn is_nil(allocator: &mut AllocEncoder, node: NodePtr) -> bool {
++    match allocator.allocator().sexp(node) {
++        SExp::Atom => allocator.allocator().atom(node).as_ref().is_empty(),
++        SExp::Pair(..) => false,
++    }
++}
++
++fn int_from_node(allocator: &mut AllocEncoder, node: NodePtr) -> i64 {
++    let bytes = bytes_from_node(allocator, node);
++    let mut value: i64 = match bytes.first() {
++        Some(first) if first & 0x80 != 0 => -1,
++        _ => 0,
++    };
++    for byte in bytes {
++        value = (value << 8) | byte as i64;
++    }
++    value
++}
++
++fn sha256(data: &[u8]) -> [u8; 32] {
++    *Sha256Input::Bytes(data).hash().bytes()
++}
++
++fn tree_hash_atom(allocator: &mut AllocEncoder, program: NodePtr) -> NodePtr {
++    let hash = clvm_utils::tree_hash(allocator.allocator(), program).to_bytes();
++    atom(allocator, &hash)
++}
++
++struct Game {
++    commit_handler: NodePtr,
++    wait_commit_handler: NodePtr,
++    validators: Vec<NodePtr>,
++    initial_state: NodePtr,
++}
++
++impl Game {
++    fn validator(&self, allocator: &mut AllocEncoder, hash: NodePtr) -> NodePtr {
++        let wanted = bytes_from_node(allocator, hash);
++        self.validators
++            .iter()
++            .copied()
++            .find(|program| {
++                wanted == clvm_utils::tree_hash(allocator.allocator(), *program).to_bytes()
++            })
++            .expect("the validator is in the factory's registry")
++    }
++}
++
++fn run_factory(allocator: &mut AllocEncoder, args: NodePtr) -> Result<NodePtr, String> {
++    let factory = read_hex_puzzle(allocator, "games/battle/clsp/factory.hex")
++        .expect("load factory")
++        .to_clvm(allocator)
++        .unwrap();
++    run(allocator, factory, args)
++}
++
++fn factory_args(allocator: &mut AllocEncoder, values: &[i64]) -> NodePtr {
++    let nodes: Vec<NodePtr> = values.iter().map(|value| int(allocator, *value)).collect();
++    list(allocator, &nodes)
++}
++
++fn setup(allocator: &mut AllocEncoder) -> Game {
++    let args = factory_args(allocator, &[STAKE, STAKE, STAKE]);
++    let result = run_factory(allocator, args).expect("the factory runs");
++    let envelope = proper_list(allocator.allocator(), result, true).unwrap();
++    assert_eq!(int_from_node(allocator, envelope[0]), 1, "factory success");
++    let records = proper_list(allocator.allocator(), envelope[1], true).unwrap();
++    assert_eq!(records.len(), 1, "one game");
++    let record = proper_list(allocator.allocator(), records[0], true).unwrap();
++    assert_eq!(record.len(), 11, "a record has 11 fields");
++    assert_eq!(int_from_node(allocator, record[0]), STAKE);
++    assert_eq!(int_from_node(allocator, record[1]), STAKE);
++    assert_eq!(
++        int_from_node(allocator, record[2]),
++        1,
++        "the proposer goes first"
++    );
++    assert!(is_nil(allocator, record[3]), "no initial move");
++    assert_eq!(int_from_node(allocator, record[4]), 32);
++    assert_eq!(int_from_node(allocator, record[6]), 0);
++    assert_eq!(int_from_node(allocator, record[10]), STAKE);
++    let validators = proper_list(allocator.allocator(), record[9], true).unwrap();
++    assert_eq!(validators.len(), 3, "commit, respond and reveal");
++    Game {
++        commit_handler: record[7],
++        wait_commit_handler: record[8],
++        validators,
++        initial_state: record[5],
++    }
++}
++
++/// `(hp_mover hp_waiter round commit pending_move . commit_hash)`
++fn make_state(
++    allocator: &mut AllocEncoder,
++    hp_mover: i64,
++    hp_waiter: i64,
++    round: i64,
++    commit: &[u8],
++    pending_move: &[u8],
++    commit_hash: NodePtr,
++) -> NodePtr {
++    let fields = [
++        int(allocator, hp_mover),
++        int(allocator, hp_waiter),
++        int(allocator, round),
++        atom(allocator, commit),
++        atom(allocator, pending_move),
++    ];
++    let mut tail = commit_hash;
++    for field in fields.iter().rev() {
++        tail = allocator.allocator().new_pair(*field, tail).unwrap();
++    }
++    tail
++}
++
++struct StateFields {
++    hp_mover: i64,
++    hp_waiter: i64,
++    round: i64,
++    commit: Vec<u8>,
++    pending_move: Vec<u8>,
++}
++
++fn read_state(allocator: &mut AllocEncoder, state: NodePtr) -> StateFields {
++    let mut fields = Vec::new();
++    let mut node = state;
++    for _ in 0..5 {
++        match allocator.allocator().sexp(node) {
++            SExp::Pair(first, rest) => {
++                fields.push(first);
++                node = rest;
++            }
++            SExp::Atom => panic!("the state is too short"),
++        }
++    }
++    StateFields {
++        hp_mover: int_from_node(allocator, fields[0]),
++        hp_waiter: int_from_node(allocator, fields[1]),
++        round: int_from_node(allocator, fields[2]),
++        commit: bytes_from_node(allocator, fields[3]),
++        pending_move: bytes_from_node(allocator, fields[4]),
++    }
++}
++
++/// What a validator made of a legal move.
++struct Accepted {
++    next_validator_hash: NodePtr,
++    new_state: NodePtr,
++    max_move_size: i64,
++}
++
++/// Runs a validator without evidence. None is a slash.
++fn validate(
++    allocator: &mut AllocEncoder,
++    validator: NodePtr,
++    state: NodePtr,
++    game_move: &[u8],
++    mover_share: i64,
++) -> Option<Accepted> {
++    let amount = int(allocator, AMOUNT);
++    let move_node = atom(allocator, game_move);
++    let share = int(allocator, mover_share);
++    let referee_args = crate::referee::types::encode_referee_args(
++        allocator,
++        [
++            NodePtr::NIL,
++            NodePtr::NIL,
++            NodePtr::NIL,
++            amount,
++            NodePtr::NIL,
++            NodePtr::NIL,
++            move_node,
++            NodePtr::NIL,
++            NodePtr::NIL,
++            share,
++            NodePtr::NIL,
++        ],
++    )
++    .unwrap();
++    let validator_hash = tree_hash_atom(allocator, validator);
++    let tail = allocator
++        .allocator()
++        .new_pair(validator, NodePtr::NIL)
++        .unwrap();
++    let payload = allocator.allocator().new_pair(state, tail).unwrap();
++    let args = list(allocator, &[validator_hash, referee_args, payload]);
++    let result = run(allocator, validator, args).expect("a validator doesn't raise");
++    let fields = crate::tests::validator_fields(allocator.allocator(), result).unwrap();
++    if fields.is_empty() {
++        return None;
++    }
++    Some(Accepted {
++        next_validator_hash: fields[0],
++        new_state: fields.get(1).copied().unwrap_or(NodePtr::NIL),
++        max_move_size: fields
++            .get(2)
++            .map(|node| int_from_node(allocator, *node))
++            .unwrap_or(0),
++    })
++}
++
++struct MyTurn {
++    game_move: Vec<u8>,
++    mover_share: i64,
++    their_turn_handler: NodePtr,
++}
++
++/// Runs a my-turn handler. A rejection of the local move is an `Err` with its tag.
++fn my_turn(
++    allocator: &mut AllocEncoder,
++    handler: NodePtr,
++    local_move: NodePtr,
++    state: NodePtr,
++    entropy: &[u8; 32],
++) -> Result<MyTurn, Vec<u8>> {
++    let amount = int(allocator, AMOUNT);
++    let entropy = atom(allocator, entropy);
++    let args = list(
++        allocator,
++        &[local_move, amount, state, NodePtr::NIL, entropy],
++    );
++    let result = run(allocator, handler, args).expect("a my-turn handler doesn't raise");
++    let items = proper_list(allocator.allocator(), result, true).unwrap();
++    if items.len() == 2 {
++        return Err(bytes_from_node(allocator, items[0]));
++    }
++    assert_eq!(items.len(), 4, "label, move, mover share and handler");
++    Ok(MyTurn {
++        game_move: bytes_from_node(allocator, items[1]),
++        mover_share: int_from_node(allocator, items[2]),
++        their_turn_handler: items[3],
++    })
++}
++
++struct TheirTurn {
++    readable: NodePtr,
++    my_turn_handler: NodePtr,
++}
++
++fn their_turn(
++    allocator: &mut AllocEncoder,
++    handler: NodePtr,
++    pre_state: NodePtr,
++    state: NodePtr,
++    game_move: &[u8],
++    mover_share: i64,
++) -> TheirTurn {
++    let amount = int(allocator, AMOUNT);
++    let move_node = atom(allocator, game_move);
++    let share = int(allocator, mover_share);
++    let args = list(
++        allocator,
++        &[amount, pre_state, state, move_node, NodePtr::NIL, share],
++    );
++    let result = run(allocator, handler, args).expect("a their-turn handler doesn't raise");
++    let items = proper_list(allocator.allocator(), result, true).unwrap();
++    assert!(items.len() >= 2, "readable and evidence");
++    assert!(is_nil(allocator, items[1]), "Arcane Battle has no evidence");
++    TheirTurn {
++        readable: items[0],
++        my_turn_handler: items.get(2).copied().unwrap_or(NodePtr::NIL),
++    }
++}
++
++struct Finished {
++    rounds: i64,
++    /// The HP of the proposer, who commits in the odd rounds, and of the accepter.
++    hp_proposer: i64,
++    hp_accepter: i64,
++    /// The mover share of the last reveal, which is the responder's.
++    responder_share: i64,
++    /// Whether the proposer responded in the last round.
++    proposer_responded: bool,
++}
++
++/// Plays a battle through both players' handlers, with every move checked by its validator and
++/// every state compared to the rules above. A script is each round's committer and responder
++/// moves, and it repeats.
++fn play(script: &[(u8, u8)]) -> Finished {
++    let mut allocator = AllocEncoder::new();
++    let game = setup(&mut allocator);
++    let commit_hash = tree_hash_atom(&mut allocator, game.validators[0]);
++
++    // The proposer commits first, so the accepter waits for a commitment.
++    let mut committer_handler = game.commit_handler;
++    let mut responder_handler = game.wait_commit_handler;
++    let mut validator_hash = commit_hash;
++    let mut state = game.initial_state;
++    let mut hp = (START_HP, START_HP);
++    let mut round = 1;
++    let mut proposer_commits = true;
++
++    loop {
++        let (committer_move, responder_move) = script[(round as usize - 1) % script.len()];
++        let entropy = sha256(format!("round {round}").as_bytes());
++
++        // Commit.
++        let validator = game.validator(&mut allocator, validator_hash);
++        let local = atom(&mut allocator, &[committer_move]);
++        let commit = my_turn(&mut allocator, committer_handler, local, state, &entropy)
++            .expect("a move is accepted");
++        let mut reveal = entropy[..16].to_vec();
++        reveal.push(committer_move);
++        assert_eq!(commit.game_move, sha256(&reveal), "the commitment");
++        assert_eq!(commit.mover_share, 0);
++        let accepted = validate(&mut allocator, validator, state, &commit.game_move, 0)
++            .expect("the commitment is legal");
++        assert_eq!(accepted.max_move_size, 1);
++        let read = their_turn(
++            &mut allocator,
++            responder_handler,
++            state,
++            accepted.new_state,
++            &commit.game_move,
++            0,
++        );
++        assert!(
++            is_nil(&mut allocator, read.readable),
++            "a commitment shows nothing"
++        );
++        let after_commit = accepted.new_state;
++        let fields = read_state(&mut allocator, after_commit);
++        assert_eq!((fields.hp_mover, fields.hp_waiter), (hp.1, hp.0));
++        assert_eq!(fields.round, round);
++        assert_eq!(fields.commit, commit.game_move);
++        assert!(fields.pending_move.is_empty());
++
++        // Respond.
++        let validator = game.validator(&mut allocator, accepted.next_validator_hash);
++        let local = atom(&mut allocator, &[responder_move]);
++        let response = my_turn(
++            &mut allocator,
++            read.my_turn_handler,
++            local,
++            after_commit,
++            &entropy,
++        )
++        .expect("a move is accepted");
++        assert_eq!(
++            response.game_move,
++            vec![responder_move],
++            "one byte, also for Scratch"
++        );
++        assert_eq!(response.mover_share, 0);
++        let accepted = validate(
++            &mut allocator,
++            validator,
++            after_commit,
++            &response.game_move,
++            0,
++        )
++        .expect("the response is legal");
++        assert_eq!(accepted.max_move_size, 17);
++        let read = their_turn(
++            &mut allocator,
++            commit.their_turn_handler,
++            after_commit,
++            accepted.new_state,
++            &response.game_move,
++            0,
++        );
++        assert_eq!(
++            int_from_node(&mut allocator, read.readable),
++            responder_move as i64,
++            "the committer reads the response"
++        );
++        let after_response = accepted.new_state;
++        let fields = read_state(&mut allocator, after_response);
++        assert_eq!((fields.hp_mover, fields.hp_waiter), hp);
++        assert_eq!(fields.pending_move, vec![responder_move]);
++
++        // Reveal.
++        let outcome = resolve(hp.0, hp.1, round, committer_move, responder_move);
++        let validator = game.validator(&mut allocator, accepted.next_validator_hash);
++        let revealed = my_turn(
++            &mut allocator,
++            read.my_turn_handler,
++            NodePtr::NIL,
++            after_response,
++            &entropy,
++        )
++        .expect("a reveal needs no input");
++        assert_eq!(revealed.game_move, reveal);
++        assert_eq!(revealed.mover_share, outcome.responder_share);
++        let accepted = validate(
++            &mut allocator,
++            validator,
++            after_response,
++            &revealed.game_move,
++            revealed.mover_share,
++        )
++        .expect("the reveal is legal");
++        let read = their_turn(
++            &mut allocator,
++            response.their_turn_handler,
++            after_response,
++            accepted.new_state,
++            &revealed.game_move,
++            revealed.mover_share,
++        );
++        assert_eq!(
++            int_from_node(&mut allocator, read.readable),
++            committer_move as i64,
++            "the responder reads the revealed move"
++        );
++
++        if outcome.ended {
++            assert!(is_nil(&mut allocator, accepted.next_validator_hash));
++            assert!(is_nil(&mut allocator, accepted.new_state));
++            assert_eq!(accepted.max_move_size, 0);
++            assert!(is_nil(&mut allocator, revealed.their_turn_handler));
++            assert!(is_nil(&mut allocator, read.my_turn_handler));
++            let (hp_proposer, hp_accepter) = if proposer_commits {
++                (outcome.hp_committer, outcome.hp_responder)
++            } else {
++                (outcome.hp_responder, outcome.hp_committer)
++            };
++            return Finished {
++                rounds: round,
++                hp_proposer,
++                hp_accepter,
++                responder_share: outcome.responder_share,
++                proposer_responded: !proposer_commits,
++            };
++        }
++
++        assert_eq!(accepted.max_move_size, 32);
++        assert_eq!(
++            bytes_from_node(&mut allocator, accepted.next_validator_hash),
++            bytes_from_node(&mut allocator, commit_hash),
++            "the next round starts at the commit validator"
++        );
++        let fields = read_state(&mut allocator, accepted.new_state);
++        assert_eq!(
++            (fields.hp_mover, fields.hp_waiter),
++            (outcome.hp_responder, outcome.hp_committer),
++            "the responder commits next"
++        );
++        assert_eq!(fields.round, round + 1);
++        assert!(fields.commit.is_empty() && fields.pending_move.is_empty());
++
++        // The players swap roles.
++        hp = (outcome.hp_responder, outcome.hp_committer);
++        committer_handler = read.my_turn_handler;
++        responder_handler = revealed.their_turn_handler;
++        validator_hash = accepted.next_validator_hash;
++        state = accepted.new_state;
++        proposer_commits = !proposer_commits;
++        round += 1;
++    }
++}
++
++fn test_battle_factory_rejects_bad_terms() {
++    let mut allocator = AllocEncoder::new();
++    for short in [[STAKE - 1, STAKE, STAKE], [STAKE, STAKE - 1, STAKE]] {
++        let args = factory_args(&mut allocator, &short);
++        let result = run_factory(&mut allocator, args).expect("a short reserve doesn't raise");
++        let envelope = proper_list(allocator.allocator(), result, true).unwrap();
++        assert!(is_nil(&mut allocator, envelope[0]), "not a success");
++        assert_eq!(
++            int_from_node(&mut allocator, envelope[1]),
++            (short[0] < STAKE) as i64,
++            "proposer short"
++        );
++        assert_eq!(
++            int_from_node(&mut allocator, envelope[2]),
++            (short[1] < STAKE) as i64,
++            "accepter short"
++        );
++    }
++    for bad in [
++        vec![STAKE, STAKE, 0],
++        vec![STAKE, STAKE, -1],
++        vec![STAKE, STAKE],
++        vec![STAKE, STAKE, STAKE, 1],
++    ] {
++        let args = factory_args(&mut allocator, &bad);
++        assert!(
++            run_factory(&mut allocator, args).is_err(),
++            "{bad:?} must raise"
++        );
++    }
++}
++
++fn test_battle_plays_every_move() {
++    // Every move on both sides, so Scratch, which is the byte 0x00, commits, responds and reveals.
++    let finished = play(&[
++        (SCRATCH, SHIELD),
++        (EMBER, BLIZZARD),
++        (BUBBLE, SHADOW),
++        (VINE, THUNDER),
++        (THUNDER, VINE),
++        (SHADOW, BUBBLE),
++        (BLIZZARD, EMBER),
++        (SHIELD, SCRATCH),
++    ]);
++    assert!(finished.rounds > 8, "the script went around");
++    assert!(
++        finished.hp_proposer == 0 || finished.hp_accepter == 0 || finished.rounds == MAX_ROUNDS
++    );
++}
++
++fn test_battle_knockout_pays_the_winner() {
++    // Ember against Vine deals 25 and takes 8: the Ember player wins in round 4.
++    let finished = play(&[(EMBER, VINE), (VINE, EMBER)]);
++    assert_eq!(finished.rounds, 4);
++    assert_eq!((finished.hp_proposer, finished.hp_accepter), (68, 0));
++    // The accepter committed in round 4, so the proposer responded, and takes the pot.
++    assert!(finished.proposer_responded);
++    assert_eq!(finished.responder_share, AMOUNT);
++
++    let finished = play(&[(VINE, EMBER), (EMBER, VINE)]);
++    assert_eq!(finished.rounds, 4);
++    assert_eq!((finished.hp_proposer, finished.hp_accepter), (0, 68));
++    assert!(finished.proposer_responded);
++    assert_eq!(finished.responder_share, 0);
++}
++
++fn test_battle_double_knockout_splits() {
++    let finished = play(&[(EMBER, EMBER)]);
++    assert_eq!(finished.rounds, 10);
++    assert_eq!((finished.hp_proposer, finished.hp_accepter), (0, 0));
++    assert_eq!(finished.responder_share, AMOUNT / 2);
++}
++
++fn test_battle_round_cap() {
++    // Nobody is ever hurt behind a shield, so the cap ends it as a draw.
++    let finished = play(&[(SHIELD, SHIELD)]);
++    assert_eq!(finished.rounds, MAX_ROUNDS);
++    assert_eq!((finished.hp_proposer, finished.hp_accepter), (100, 100));
++    assert_eq!(finished.responder_share, AMOUNT / 2);
++
++    // One exchange in round 1, and the fighter with more HP wins at the cap. The accepter commits
++    // in round 20, so the proposer, who is ahead, responds and takes the pot.
++    let mut script = vec![(EMBER, SCRATCH)];
++    script.extend(std::iter::repeat_n((SHIELD, SHIELD), 19));
++    let finished = play(&script);
++    assert_eq!(finished.rounds, MAX_ROUNDS);
++    assert_eq!((finished.hp_proposer, finished.hp_accepter), (92, 80));
++    assert!(finished.proposer_responded);
++    assert_eq!(finished.responder_share, AMOUNT);
++
++    // The same exchange the other way around, and the proposer gets nothing.
++    let mut script = vec![(SCRATCH, EMBER)];
++    script.extend(std::iter::repeat_n((SHIELD, SHIELD), 19));
++    let finished = play(&script);
++    assert_eq!((finished.hp_proposer, finished.hp_accepter), (80, 92));
++    assert_eq!(finished.responder_share, 0);
++}
++
++/// The reveal validator against every cell of the damage table.
++fn test_battle_damage_table() {
++    let mut allocator = AllocEncoder::new();
++    let game = setup(&mut allocator);
++    let commit_hash = tree_hash_atom(&mut allocator, game.validators[0]);
++    let reveal_validator = game.validators[2];
++    for committer_move in 0..8u8 {
++        for responder_move in 0..8u8 {
++            let mut reveal = vec![0x5a; 16];
++            reveal.push(committer_move);
++            let state = make_state(
++                &mut allocator,
++                START_HP,
++                START_HP,
++                1,
++                &sha256(&reveal),
++                &[responder_move],
++                commit_hash,
++            );
++            let accepted = validate(&mut allocator, reveal_validator, state, &reveal, 0)
++                .expect("the reveal is legal");
++            let fields = read_state(&mut allocator, accepted.new_state);
++            assert_eq!(
++                (fields.hp_waiter, fields.hp_mover),
++                (
++                    START_HP - DAMAGE[responder_move as usize][committer_move as usize],
++                    START_HP - DAMAGE[committer_move as usize][responder_move as usize],
++                ),
++                "{committer_move} against {responder_move}"
++            );
++        }
++    }
++}
++
++fn test_battle_illegal_moves_are_slashed() {
++    let mut allocator = AllocEncoder::new();
++    let game = setup(&mut allocator);
++    let commit_hash = tree_hash_atom(&mut allocator, game.validators[0]);
++    let [commit, respond, reveal] = [game.validators[0], game.validators[1], game.validators[2]];
++    let commitment = [0x11; 32];
++
++    // Commit: 32 bytes, no share, and both fighters standing.
++    let initial = game.initial_state;
++    assert!(validate(&mut allocator, commit, initial, &commitment, 0).is_some());
++    for bad in [&[][..], &commitment[..31], &[0x11; 33][..]] {
++        assert!(validate(&mut allocator, commit, initial, bad, 0).is_none());
++    }
++    assert!(validate(&mut allocator, commit, initial, &commitment, 1).is_none());
++    for (hp_mover, hp_waiter) in [(0, 50), (50, 0)] {
++        let fallen = make_state(&mut allocator, hp_mover, hp_waiter, 3, &[], &[], commit_hash);
++        assert!(validate(&mut allocator, commit, fallen, &commitment, 0).is_none());
++    }
++
++    // Respond: one byte from 0x00 to 0x07, no share, and a commitment to answer.
++    let committed = make_state(&mut allocator, 100, 100, 1, &commitment, &[], commit_hash);
++    for good in 0..8u8 {
++        assert!(validate(&mut allocator, respond, committed, &[good], 0).is_some());
++    }
++    for bad in [
++        &[][..],
++        &[8][..],
++        &[0x80][..],
++        &[0xff][..],
++        &[0, 1][..],
++        &[0, 0][..],
++    ] {
++        assert!(
++            validate(&mut allocator, respond, committed, bad, 0).is_none(),
++            "{bad:?}"
++        );
++    }
++    assert!(validate(&mut allocator, respond, committed, &[EMBER], 1).is_none());
++    let uncommitted = make_state(&mut allocator, 100, 100, 1, &[], &[], commit_hash);
++    assert!(validate(&mut allocator, respond, uncommitted, &[EMBER], 0).is_none());
++
++    // Reveal: opens the commitment with a move, against a response that is a move.
++    let mut opening = vec![0x33; 16];
++    opening.push(EMBER);
++    let responded = make_state(
++        &mut allocator,
++        100,
++        100,
++        1,
++        &sha256(&opening),
++        &[VINE],
++        commit_hash,
++    );
++    assert!(validate(&mut allocator, reveal, responded, &opening, 0).is_some());
++    let mut other_move = opening.clone();
++    other_move[16] = BLIZZARD;
++    let mut other_salt = opening.clone();
++    other_salt[0] ^= 1;
++    for bad in [&other_move[..], &other_salt[..], &opening[..16], &[][..]] {
++        assert!(validate(&mut allocator, reveal, responded, bad, 0).is_none());
++    }
++    let mut long = opening.clone();
++    long.push(0);
++    let long_commit = make_state(
++        &mut allocator,
++        100,
++        100,
++        1,
++        &sha256(&long),
++        &[VINE],
++        commit_hash,
++    );
++    assert!(validate(&mut allocator, reveal, long_commit, &long, 0).is_none());
++    for bad_move in [8u8, 0x80, 0xff] {
++        let mut bad = vec![0x33; 16];
++        bad.push(bad_move);
++        let state = make_state(
++            &mut allocator,
++            100,
++            100,
++            1,
++            &sha256(&bad),
++            &[VINE],
++            commit_hash,
++        );
++        assert!(validate(&mut allocator, reveal, state, &bad, 0).is_none());
++    }
++    for bad_response in [&[][..], &[8][..], &[0x80][..], &[1, 1][..]] {
++        let state = make_state(
++            &mut allocator,
++            100,
++            100,
++            1,
++            &sha256(&opening),
++            bad_response,
++            commit_hash,
++        );
++        assert!(validate(&mut allocator, reveal, state, &opening, 0).is_none());
++    }
++
++    // A share in the middle of the battle is an attempt to walk away with the pot.
++    for share in [1, AMOUNT / 2, AMOUNT] {
++        assert!(validate(&mut allocator, reveal, responded, &opening, share).is_none());
++    }
++}
++
++/// The share of the reveal that ends the battle must be what the rules give the responder.
++fn test_battle_false_endings_are_slashed() {
++    let mut allocator = AllocEncoder::new();
++    let game = setup(&mut allocator);
++    let commit_hash = tree_hash_atom(&mut allocator, game.validators[0]);
++    let reveal = game.validators[2];
++    // (committer HP, responder HP, round, committer move, responder move, responder's share)
++    let endings = [
++        // The committer knocks the responder out.
++        (50, 20, 5, EMBER, VINE, 0),
++        // The responder knocks the committer out.
++        (20, 50, 5, VINE, EMBER, AMOUNT),
++        // Both go down.
++        (10, 10, 5, EMBER, EMBER, AMOUNT / 2),
++        // The round cap, with the committer ahead, the responder ahead, and level.
++        (60, 50, 20, SHIELD, SHIELD, 0),
++        (50, 60, 20, SHIELD, SHIELD, AMOUNT),
++        (50, 50, 20, SHIELD, SHIELD, AMOUNT / 2),
++    ];
++    for (hp_committer, hp_responder, round, committer_move, responder_move, share) in endings {
++        let mut opening = vec![0x44; 16];
++        opening.push(committer_move);
++        let state = make_state(
++            &mut allocator,
++            hp_committer,
++            hp_responder,
++            round,
++            &sha256(&opening),
++            &[responder_move],
++            commit_hash,
++        );
++        let accepted = validate(&mut allocator, reveal, state, &opening, share)
++            .expect("the true ending is legal");
++        assert!(is_nil(&mut allocator, accepted.next_validator_hash));
++        assert!(is_nil(&mut allocator, accepted.new_state));
++        assert_eq!(accepted.max_move_size, 0);
++        for claimed in [0, 1, AMOUNT / 2, AMOUNT - 1, AMOUNT, AMOUNT + 1] {
++            if claimed != share {
++                assert!(
++                    validate(&mut allocator, reveal, state, &opening, claimed).is_none(),
++                    "claiming {claimed} instead of {share}"
++                );
++            }
++        }
++    }
++}
++
++fn test_battle_handlers_reject_bad_local_moves() {
++    let mut allocator = AllocEncoder::new();
++    let game = setup(&mut allocator);
++    let entropy = [0x77; 32];
++    let respond_handler = their_turn(
++        &mut allocator,
++        game.wait_commit_handler,
++        game.initial_state,
++        game.initial_state,
++        &[0x11; 32],
++        0,
++    )
++    .my_turn_handler;
++    for handler in [game.commit_handler, respond_handler] {
++        for bad in [&[][..], &[8][..], &[0xff][..], &[0, 0][..]] {
++            let local = atom(&mut allocator, bad);
++            let rejected = my_turn(&mut allocator, handler, local, game.initial_state, &entropy);
++            assert_eq!(
++                rejected.err().as_deref(),
++                Some(&b"bad_move"[..]),
++                "{bad:?}"
++            );
++        }
++    }
++}
++
++pub fn test_funs() -> Vec<(&'static str, &'static (dyn Fn() + Send + Sync))> {
++    vec![
++        (
++            "test_battle_factory_rejects_bad_terms",
++            &test_battle_factory_rejects_bad_terms,
++        ),
++        (
++            "test_battle_plays_every_move",
++            &test_battle_plays_every_move,
++        ),
++        (
++            "test_battle_knockout_pays_the_winner",
++            &test_battle_knockout_pays_the_winner,
++        ),
++        (
++            "test_battle_double_knockout_splits",
++            &test_battle_double_knockout_splits,
++        ),
++        ("test_battle_round_cap", &test_battle_round_cap),
++        ("test_battle_damage_table", &test_battle_damage_table),
++        (
++            "test_battle_illegal_moves_are_slashed",
++            &test_battle_illegal_moves_are_slashed,
++        ),
++        (
++            "test_battle_false_endings_are_slashed",
++            &test_battle_false_endings_are_slashed,
++        ),
++        (
++            "test_battle_handlers_reject_bad_local_moves",
++            &test_battle_handlers_reject_bad_local_moves,
++        ),
++    ]
++}
+diff --git a/games/battle/ui/AmountInput.tsx b/games/battle/ui/AmountInput.tsx
+new file mode 100644
+index 00000000..bd4f4392
+--- /dev/null
++++ b/games/battle/ui/AmountInput.tsx
+@@ -0,0 +1,106 @@
++import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
++
++type Unit = 'mojo' | 'xch';
++const toXch = (mojos: bigint) => {
++  const value = mojos.toString().padStart(13, '0');
++  const whole = value.slice(0, -12).replace(/^0+/, '') || '0';
++  const frac = value.slice(-12).replace(/0+$/, '');
++  return frac ? `${whole}.${frac}` : whole;
++};
++const parse = (raw: string, unit: Unit): bigint | null => {
++  if (/^\s*$/.test(raw)) return 0n;
++  const value = raw.trim();
++  if (unit === 'mojo') return /^\d+$/.test(value) ? BigInt(value) : null;
++  if (!/^\d+(\.\d+)?$/.test(value)) return null;
++  const [whole, frac = ''] = value.split('.');
++  return frac.length <= 12 ? BigInt(whole + frac.padEnd(12, '0')) : null;
++};
++
++export function AmountInput(props: {
++  valueMojos: bigint;
++  onChange: (value: bigint) => void;
++  maxMojos?: bigint | null;
++  onUseMax?: () => void;
++  disabled?: boolean;
++  label: string;
++  exceedsLabel: string;
++  onKeyDown?: (event: KeyboardEvent<HTMLInputElement>) => void;
++}) {
++  const [unit, setUnit] = useState<Unit>('mojo');
++  const [raw, setRaw] = useState(() => props.valueMojos.toString());
++  const external = useRef(props.valueMojos);
++  useEffect(() => {
++    if (props.valueMojos === external.current) return;
++    external.current = props.valueMojos;
++    setRaw(unit === 'xch' ? toXch(props.valueMojos) : props.valueMojos.toString());
++  }, [props.valueMojos, unit]);
++  const parsed = parse(raw, unit);
++  const valid = parsed !== null && parsed > 0n;
++  const exceeds = valid && props.maxMojos != null && parsed > props.maxMojos;
++  const selectUnit = (next: Unit) => {
++    if (next === unit) return;
++    const current = parse(raw, unit);
++    setUnit(next);
++    if (current !== null) setRaw(next === 'xch' ? toXch(current) : current.toString());
++  };
++  return (
++    <div className="flex flex-col items-center gap-1 text-center">
++      <div className="flex flex-wrap items-center justify-center gap-2">
++        <span className="text-xs text-canvas-text">{props.label}</span>
++        <div className="flex rounded-md border border-canvas-border overflow-hidden text-xs">
++          <button
++            type="button"
++            onClick={() => selectUnit('mojo')}
++            className={`px-2 py-0.5 transition-colors ${unit === 'mojo' ? 'bg-canvas-bg-active font-semibold' : 'hover:bg-canvas-bg-hover'}`}
++          >
++            mojo
++          </button>
++          <button
++            type="button"
++            onClick={() => selectUnit('xch')}
++            className={`px-2 py-0.5 transition-colors border-l border-canvas-border ${unit === 'xch' ? 'bg-canvas-bg-active font-semibold' : 'hover:bg-canvas-bg-hover'}`}
++          >
++            XCH
++          </button>
++        </div>
++      </div>
++      <input
++        type="text"
++        inputMode={unit === 'xch' ? 'decimal' : 'numeric'}
++        value={raw}
++        disabled={props.disabled}
++        onKeyDown={props.onKeyDown}
++        onChange={(event) => {
++          setRaw(event.target.value);
++          const next = parse(event.target.value, unit);
++          if (next !== null && next > 0n) {
++            external.current = next;
++            props.onChange(next);
++          }
++        }}
++        className={`w-full rounded border px-2 py-1 text-center text-sm bg-canvas-bg-subtle text-canvas-text-contrast outline-none ${!valid && raw.trim() !== '' ? 'border-alert-solid' : 'border-canvas-line'}`}
++      />
++      {exceeds && (
++        <div className="flex flex-wrap items-center justify-center gap-2 text-xs text-alert-text">
++          <span>{props.exceedsLabel}</span>
++          {props.onUseMax && (
++            <button
++              type="button"
++              className="underline font-medium hover:text-alert-text-contrast transition-colors"
++              onClick={() => {
++                const max = props.maxMojos!;
++                external.current = max;
++                setRaw(unit === 'xch' ? toXch(max) : max.toString());
++                props.onChange(max);
++                props.onUseMax?.();
++              }}
++            >
++              Use max (
++              {unit === 'xch' ? `${toXch(props.maxMojos!)} XCH` : `${props.maxMojos} mojos`})
++            </button>
++          )}
++        </div>
++      )}
++    </div>
++  );
++}
+diff --git a/games/battle/ui/Battle.tsx b/games/battle/ui/Battle.tsx
+new file mode 100644
+index 00000000..9befc4ca
+--- /dev/null
++++ b/games/battle/ui/Battle.tsx
+@@ -0,0 +1,152 @@
++import { useEffect, useRef } from 'react';
++import type { GameMountView, SettlementOutcome } from '../../host';
++import { BattleRules } from './BattleRules';
++import { formatBattleMojos } from './formatting';
++import { BATTLE_MAX_ROUNDS, BATTLE_MOVES, BATTLE_START_HP, battleMoveName } from './rules';
++import type { BattleHand, BattleHandState, BattleRound } from './serialize';
++import { useBattleHand } from './useBattleHand';
++
++export interface BattleProps {
++  view: GameMountView<BattleHand>;
++}
++
++/** What the player is told to do, or is waiting for. */
++export function battleStatus(state: BattleHandState, opponentName: string): string {
++  switch (state.phase) {
++    case 'commit':
++      return `Round ${state.round}: lock in a secret move`;
++    case 'wait-response':
++      return `Waiting for ${opponentName} to answer your secret move…`;
++    case 'reveal':
++      return 'Showing your move…';
++    case 'wait-commit':
++      return `Waiting for ${opponentName} to lock in a secret move…`;
++    case 'respond':
++      return `Round ${state.round}: ${opponentName} locked in a move. Pick yours`;
++    case 'wait-reveal':
++      return `Waiting for ${opponentName} to show their move…`;
++    case 'ended':
++      return battleEndStatus(state);
++  }
++}
++
++const ABNORMAL: Partial<Record<SettlementOutcome, string>> = {
++  opponent_timed_out: 'Your opponent timed out',
++  timed_out_waiting_for_our_move: 'You timed out',
++  attempt_to_move_failed: 'Your move was too late',
++  slashed_opponent: 'Your opponent cheated and lost the pot',
++  opponent_slashed_us: 'Your move was refused on chain',
++  opponent_cheated: 'Your opponent cheated',
++};
++
++export function battleEndStatus(state: BattleHandState): string {
++  if (state.result === 'win') return 'You won the battle';
++  if (state.result === 'lose') return 'You lost the battle';
++  if (state.result === 'draw') return 'The battle is a draw';
++  const abnormal = state.settlementOutcome ? ABNORMAL[state.settlementOutcome] : undefined;
++  return abnormal ?? 'The battle ended early';
++}
++
++export function formatBattleRoundLog(round: BattleRound): string {
++  return `Round ${round.round}: you ${battleMoveName(round.myMove)}, they ${battleMoveName(
++    round.theirMove,
++  )}. HP ${round.myHp} to ${round.theirHp}`;
++}
++
++function HpBar({ name, hp }: { name: string; hp: bigint }) {
++  const percent = Number((hp * 100n) / BATTLE_START_HP);
++  return (
++    <div className="flex w-56 flex-col gap-1">
++      <div className="flex justify-between text-sm font-semibold text-canvas-text-contrast">
++        <span className="truncate">{name}</span>
++        <span className="tabular-nums">{String(hp)} HP</span>
++      </div>
++      <div
++        className="h-3 overflow-hidden rounded-full border border-canvas-line bg-canvas-bg"
++        role="progressbar"
++        aria-label={`${name} HP`}
++        aria-valuemin={0}
++        aria-valuemax={Number(BATTLE_START_HP)}
++        aria-valuenow={Number(hp)}
++      >
++        <div
++          className="h-full bg-primary-solid transition-[width] duration-300"
++          style={{ width: `${percent}%` }}
++        />
++      </div>
++    </div>
++  );
++}
++
++export default function Battle({ view }: BattleProps) {
++  const { state, playMove } = useBattleHand(view);
++  const myName = view.myName ?? 'You';
++  const opponentName = view.opponentName ?? 'Opponent';
++  const canPick = !view.frozen && (state.phase === 'commit' || state.phase === 'respond');
++  const yours = state.phase === 'commit' || state.phase === 'respond';
++
++  // Each resolved round goes to the hand history once. The rounds that were already resolved
++  // when this mount started are in the history.
++  const loggedRef = useRef(state.rounds.length);
++  useEffect(() => {
++    if (view.frozen) return;
++    const fresh = state.rounds.slice(loggedRef.current);
++    if (fresh.length === 0) return;
++    if (loggedRef.current === 0) {
++      view.appendGameLog(`Arcane Battle ${formatBattleMojos(state.perPlayerStake)}`);
++    }
++    fresh.forEach((round) => view.appendGameLog(formatBattleRoundLog(round)));
++    if (state.phase === 'ended') {
++      view.appendGameLog(battleEndStatus(state));
++      view.appendGameLog('');
++    }
++    loggedRef.current = state.rounds.length;
++  }, [view, state]);
++
++  return (
++    <div className="relative flex flex-col items-center gap-4 py-4">
++      <div className="absolute right-0 top-4 z-10">
++        <BattleRules />
++      </div>
++      <p
++        className={`min-h-9 rounded-full px-4 py-1.5 text-center text-sm font-semibold ${
++          yours
++            ? 'bg-primary-solid text-primary-on-primary'
++            : 'border border-canvas-line text-canvas-text-contrast'
++        }`}
++        aria-live="polite"
++      >
++        {battleStatus(state, opponentName)}
++      </p>
++      <div className="flex flex-wrap items-start justify-center gap-6">
++        <HpBar name={myName} hp={state.myHp} />
++        <HpBar name={opponentName} hp={state.theirHp} />
++      </div>
++      <p className="text-xs text-canvas-text">
++        Round {String(state.round)} of {String(BATTLE_MAX_ROUNDS)}
++        {state.myMove !== null ? `, your move: ${battleMoveName(state.myMove)}` : ''}
++        {state.theirMove !== null ? `, their move: ${battleMoveName(state.theirMove)}` : ''}
++      </p>
++      <div className="grid grid-cols-4 gap-2">
++        {BATTLE_MOVES.map((name, index) => (
++          <button
++            key={name}
++            type="button"
++            disabled={!canPick}
++            onClick={() => playMove(BigInt(index))}
++            className="rounded border border-canvas-line bg-canvas-bg px-3 py-2 text-sm font-medium text-canvas-text-contrast hover:bg-canvas-bg-hover disabled:opacity-40"
++          >
++            {name}
++          </button>
++        ))}
++      </div>
++      {state.rounds.length > 0 && (
++        <ol className="flex max-h-40 w-full max-w-md flex-col-reverse gap-1 overflow-y-auto text-xs text-canvas-text">
++          {state.rounds.map((round) => (
++            <li key={String(round.round)}>{formatBattleRoundLog(round)}</li>
++          ))}
++        </ol>
++      )}
++    </div>
++  );
++}
+diff --git a/games/battle/ui/BattleRules.tsx b/games/battle/ui/BattleRules.tsx
+new file mode 100644
+index 00000000..4780d0bc
+--- /dev/null
++++ b/games/battle/ui/BattleRules.tsx
+@@ -0,0 +1,66 @@
++import { Popover } from 'radix-ui';
++import { BATTLE_MAX_ROUNDS, BATTLE_MOVES, BATTLE_START_HP, battleDamage } from './rules';
++
++/**
++ * The Rules? button and its popover. The popover renders in place, not in a portal, so it stays
++ * inside the game view: whatever covers or disables the game covers and disables the rules too.
++ */
++export function BattleRules() {
++  return (
++    <Popover.Root>
++      <Popover.Trigger className="rounded border border-canvas-line px-2 py-0.5 text-xs text-canvas-text-contrast hover:bg-canvas-bg-hover">
++        Rules?
++      </Popover.Trigger>
++      <Popover.Content
++        align="end"
++        sideOffset={4}
++        collisionPadding={8}
++        className="z-10 w-[30rem] max-w-[calc(100vw-1rem)] max-h-(--radix-popover-content-available-height) overflow-y-auto rounded-md border border-canvas-line bg-canvas-bg p-4 text-left text-sm text-canvas-text-contrast shadow-md outline-hidden"
++      >
++        <h2 className="text-base font-medium">Arcane Battle rules</h2>
++        <h3 className="mt-3 font-semibold">Goal</h3>
++        <p className="mt-1">
++          Knock your opponent&rsquo;s fighter out. Both fighters start with{' '}
++          {String(BATTLE_START_HP)} HP, and the winner takes both stakes.
++        </p>
++        <h3 className="mt-3 font-semibold">How to play</h3>
++        <ol className="mt-1 list-decimal space-y-1 pl-5">
++          <li>One player locks in a move in secret.</li>
++          <li>The other player picks a move in the open.</li>
++          <li>The secret move is shown, and both moves land at once.</li>
++          <li>The players swap who locks in first, and the next round starts.</li>
++        </ol>
++        <p className="mt-1">
++          If both fighters are knocked out in the same round, the stakes are split. After round{' '}
++          {String(BATTLE_MAX_ROUNDS)} the fighter with more HP wins, and equal HP is a draw.
++        </p>
++        <h3 className="mt-3 font-semibold">Damage</h3>
++        <p className="mt-1">Each row is your move, and each column is your opponent&rsquo;s.</p>
++        <table className="mt-2 w-full border-collapse text-center text-xs tabular-nums">
++          <thead>
++            <tr>
++              <th />
++              {BATTLE_MOVES.map((name) => (
++                <th key={name} className="px-1 font-medium" title={name}>
++                  {name.slice(0, 3)}
++                </th>
++              ))}
++            </tr>
++          </thead>
++          <tbody>
++            {BATTLE_MOVES.map((name, attacker) => (
++              <tr key={name}>
++                <th className="pr-2 text-left font-medium">{name}</th>
++                {BATTLE_MOVES.map((defenderName, defender) => (
++                  <td key={defenderName} className="border border-canvas-line px-1">
++                    {String(battleDamage(BigInt(attacker), BigInt(defender)))}
++                  </td>
++                ))}
++              </tr>
++            ))}
++          </tbody>
++        </table>
++      </Popover.Content>
++    </Popover.Root>
++  );
++}
+diff --git a/games/battle/ui/battle.test.ts b/games/battle/ui/battle.test.ts
+new file mode 100644
+index 00000000..f1f0600c
+--- /dev/null
++++ b/games/battle/ui/battle.test.ts
+@@ -0,0 +1,368 @@
++import { readFileSync } from 'node:fs';
++import { join } from 'node:path';
++import React from 'react';
++import { act, create, type ReactTestRenderer } from 'react-test-renderer';
++import { Program } from 'clvm-lib';
++import type { GameMountView, LiveGamePort } from '../../host';
++import { testStateCodec } from '../../testStateCodec';
++import { battleEndStatus, battleStatus, formatBattleRoundLog } from './Battle';
++import registration, { battleProposalParameters } from './handProposal';
++import {
++  BATTLE_DAMAGE_TABLE_HEX,
++  BATTLE_MAX_ROUNDS,
++  BATTLE_MOVES,
++  battleDamage,
++  resolveBattleRound,
++} from './rules';
++import {
++  battleAfterLocalMove,
++  battleAfterReveal,
++  createBattleHand,
++  isBattleHandState,
++  isBattleTurn,
++  restoreBattleHand,
++  type BattleHand,
++  type BattleHandState,
++} from './serialize';
++import { battleMoveReadable, useBattleHand } from './useBattleHand';
++
++const battleStateCodec = testStateCodec<BattleHandState>('battle');
++
++const [SCRATCH, EMBER, , VINE, , , , SHIELD] = [0n, 1n, 2n, 3n, 4n, 5n, 6n, 7n];
++const STAKE = 500n;
++
++function newHand(ourTurn: boolean): BattleHand {
++  return createBattleHand({
++    members: [
++      {
++        playerAContribution: STAKE,
++        playerBContribution: STAKE,
++        ourTurn,
++        readableParameters: Program.fromBigInt(STAKE),
++      },
++    ],
++  });
++}
++
++function opponentMoved(hand: BattleHand, readable: Program, moverShare = 0n): void {
++  hand.receive({ type: 'move-readable', memberIndex: 0, readable, moverShare });
++}
++
++/**
++ * Plays a battle between two hands, relaying what the handlers would show each player: nothing
++ * for a commitment, and otherwise the move. A script is each round's committer and responder
++ * moves, and it repeats.
++ */
++function playBattle(script: readonly (readonly [bigint, bigint])[]) {
++  const proposer = newHand(true);
++  const accepter = newHand(false);
++  for (let round = 0; ; round += 1) {
++    const [committerMove, responderMove] = script[round % script.length]!;
++    const [committer, responder] = round % 2 === 0 ? [proposer, accepter] : [accepter, proposer];
++    expect(committer.getState().phase).toBe('commit');
++    expect(responder.getState().phase).toBe('wait-commit');
++
++    committer.update((state) => battleAfterLocalMove(state, committerMove));
++    opponentMoved(responder, Program.nil);
++    expect(responder.getState().phase).toBe('respond');
++
++    responder.update((state) => battleAfterLocalMove(state, responderMove));
++    opponentMoved(committer, Program.fromBigInt(responderMove));
++    expect(committer.getState().phase).toBe('reveal');
++
++    committer.update(battleAfterReveal);
++    opponentMoved(responder, Program.fromBigInt(committerMove));
++
++    // Both players see the same battle from their own sides.
++    const [mine, theirs] = [committer.getState(), responder.getState()];
++    expect([mine.myHp, mine.theirHp]).toEqual([theirs.theirHp, theirs.myHp]);
++    expect(mine.rounds.length).toBe(round + 1);
++    expect(theirs.rounds.length).toBe(round + 1);
++    if (mine.phase === 'ended') {
++      expect(theirs.phase).toBe('ended');
++      return { proposer: proposer.getState(), accepter: accepter.getState() };
++    }
++  }
++}
++
++describe('Arcane Battle rules', () => {
++  it('has the damage table of the validators', () => {
++    const rue = readFileSync(join(__dirname, '../../../puzzles/games/battle/rules.rue'), 'utf8');
++    const table = /const DAMAGE_TABLE: Bytes\s*=\s*0x([0-9a-f]+);/.exec(rue);
++    expect(table?.[1]).toBe(BATTLE_DAMAGE_TABLE_HEX);
++    expect(BATTLE_DAMAGE_TABLE_HEX).toHaveLength(BATTLE_MOVES.length ** 2 * 2);
++  });
++
++  it('keeps every cell below 0x80, where a byte turns negative', () => {
++    for (let attacker = 0n; attacker < 8n; attacker += 1n) {
++      for (let defender = 0n; defender < 8n; defender += 1n) {
++        expect(battleDamage(attacker, defender)).toBeLessThan(0x80n);
++      }
++    }
++    expect(battleDamage(EMBER, VINE)).toBe(25n);
++    expect(battleDamage(VINE, EMBER)).toBe(8n);
++    expect(battleDamage(EMBER, SHIELD)).toBe(0n);
++  });
++
++  it('resolves knockouts, a double knockout and the round cap', () => {
++    expect(resolveBattleRound(50n, 20n, 5n, EMBER, VINE)).toEqual({
++      hpCommitter: 42n,
++      hpResponder: 0n,
++      winner: 'committer',
++    });
++    expect(resolveBattleRound(20n, 50n, 5n, VINE, EMBER).winner).toBe('responder');
++    expect(resolveBattleRound(10n, 10n, 5n, EMBER, EMBER).winner).toBe('draw');
++    expect(resolveBattleRound(60n, 50n, 5n, SHIELD, SHIELD).winner).toBeNull();
++    expect(resolveBattleRound(60n, 50n, BATTLE_MAX_ROUNDS, SHIELD, SHIELD).winner).toBe(
++      'committer',
++    );
++    expect(resolveBattleRound(50n, 60n, BATTLE_MAX_ROUNDS, SHIELD, SHIELD).winner).toBe(
++      'responder',
++    );
++    expect(resolveBattleRound(50n, 50n, BATTLE_MAX_ROUNDS, SHIELD, SHIELD).winner).toBe('draw');
++  });
++});
++
++describe('Arcane Battle hand', () => {
++  it('plays a knockout the same way for both players', () => {
++    // Ember against Vine deals 25 and takes 8, so the proposer wins in round 4.
++    const { proposer, accepter } = playBattle([
++      [EMBER, VINE],
++      [VINE, EMBER],
++    ]);
++    expect(proposer).toMatchObject({ phase: 'ended', result: 'win', myHp: 68n, theirHp: 0n });
++    expect(accepter).toMatchObject({ phase: 'ended', result: 'lose', myHp: 0n, theirHp: 68n });
++    expect(proposer.rounds).toHaveLength(4);
++    expect(battleEndStatus(proposer)).toBe('You won the battle');
++    expect(battleEndStatus(accepter)).toBe('You lost the battle');
++    expect(formatBattleRoundLog(proposer.rounds[0]!)).toBe(
++      'Round 1: you Ember, they Vine. HP 92 to 75',
++    );
++  });
++
++  it('ends a double knockout and a shielded battle as draws', () => {
++    const knockout = playBattle([[EMBER, EMBER]]);
++    expect(knockout.proposer).toMatchObject({ result: 'draw', myHp: 0n, theirHp: 0n });
++    expect(knockout.proposer.rounds).toHaveLength(10);
++
++    const shields = playBattle([[SHIELD, SHIELD]]);
++    expect(shields.accepter).toMatchObject({ result: 'draw', myHp: 100n, theirHp: 100n });
++    expect(shields.accepter.rounds).toHaveLength(Number(BATTLE_MAX_ROUNDS));
++    expect(shields.accepter.round).toBe(BATTLE_MAX_ROUNDS);
++  });
++
++  it('reads Scratch, which is zero, as a move', () => {
++    const { proposer } = playBattle([[SCRATCH, SCRATCH]]);
++    expect(proposer.rounds[0]).toMatchObject({ myMove: 0n, theirMove: 0n, myHp: 90n });
++  });
++
++  it('refuses moves and readables that its phase has no place for', () => {
++    const hand = newHand(false);
++    expect(() => hand.update((state) => battleAfterLocalMove(state, EMBER))).toThrow(
++      "can't take a move",
++    );
++    expect(() => hand.update(battleAfterReveal)).toThrow("can't reveal");
++    expect(() => opponentMoved(hand, Program.fromBigInt(3n))).toThrow('commitment');
++    opponentMoved(hand, Program.nil);
++    expect(() => opponentMoved(hand, Program.nil)).toThrow('opponent move while in respond');
++    hand.update((state) => battleAfterLocalMove(state, EMBER));
++    expect(() => opponentMoved(hand, Program.fromBigInt(8n))).toThrow('the move 8');
++    expect(() =>
++      hand.receive({ type: 'message-readable', memberIndex: 0, readable: Program.nil }),
++    ).toThrow('message readables');
++    expect(() => hand.receive({ type: 'hand-ended', memberIndex: 1, outcome: null })).toThrow(
++      'one game',
++    );
++  });
++
++  it('keeps what is known when the hand ends early', () => {
++    const hand = newHand(true);
++    hand.update((state) => battleAfterLocalMove(state, EMBER));
++    hand.receive({ type: 'hand-ended', memberIndex: 0, outcome: 'opponent_timed_out' });
++    const state = hand.getState();
++    expect(state).toMatchObject({
++      phase: 'ended',
++      result: null,
++      settlementOutcome: 'opponent_timed_out',
++    });
++    expect(isBattleTurn(state.phase)).toBe(false);
++    expect(battleEndStatus(state)).toBe('Your opponent timed out');
++    expect(battleStatus(state, 'Peer')).toBe('Your opponent timed out');
++  });
++
++  it('restores every state of a battle, and nothing else', () => {
++    const hand = newHand(true);
++    const steps: BattleHandState[] = [hand.getState()];
++    hand.update((state) => battleAfterLocalMove(state, EMBER));
++    steps.push(hand.getState());
++    opponentMoved(hand, Program.fromBigInt(VINE));
++    steps.push(hand.getState());
++    hand.update(battleAfterReveal);
++    steps.push(hand.getState());
++    opponentMoved(hand, Program.nil);
++    steps.push(hand.getState());
++    hand.update((state) => battleAfterLocalMove(state, SHIELD));
++    steps.push(hand.getState());
++    for (const state of steps) {
++      const saved = battleStateCodec.encode(state);
++      expect(restoreBattleHand(battleStateCodec.decode(saved)).getState()).toEqual(state);
++    }
++
++    const [initial] = steps;
++    for (const broken of [
++      null,
++      {},
++      { ...initial, perPlayerStake: 0n },
++      { ...initial, phase: 'attack' },
++      { ...initial, round: 21n },
++      { ...initial, myHp: 101n },
++      { ...initial, myMove: 8n },
++      // A move that the phase hasn't made yet, and a missing one.
++      { ...initial, myMove: 1n },
++      { ...initial, phase: 'reveal', myMove: 1n },
++      { ...initial, round: 2n },
++      { ...initial, result: 'win' },
++      { ...initial, settlementOutcome: 'not an outcome' },
++    ]) {
++      expect(isBattleHandState(broken)).toBe(false);
++      expect(() => restoreBattleHand(broken)).toThrow('saved state is invalid');
++    }
++  });
++
++  it('takes equal positive stakes that match the factory', () => {
++    const member = {
++      playerAContribution: STAKE,
++      playerBContribution: STAKE,
++      ourTurn: true,
++      readableParameters: Program.fromBigInt(STAKE),
++    };
++    expect(createBattleHand({ members: [member] }).getState().perPlayerStake).toBe(STAKE);
++    for (const members of [
++      [],
++      [member, member],
++      [{ ...member, playerBContribution: STAKE + 1n }],
++      [{ ...member, playerAContribution: 0n, playerBContribution: 0n }],
++      [{ ...member, readableParameters: Program.fromBigInt(STAKE + 1n) }],
++    ]) {
++      expect(() => createBattleHand({ members })).toThrow('Arcane Battle requires');
++    }
++  });
++});
++
++describe('Arcane Battle proposal', () => {
++  it('takes a positive stake', () => {
++    expect(battleProposalParameters.decode(100n)).toBe(100n);
++    expect(battleProposalParameters.encode(100n)).toBe(100n);
++    for (const bad of [0n, -1n, 100, '100', null, [100n]]) {
++      expect(battleProposalParameters.decode(bad)).toBeNull();
++    }
++    const proposal = {
++      gameType: 'battle',
++      playerAContribution: 100n,
++      playerBContribution: 100n,
++      senderIsPlayerA: true,
++      gameTimeout: 10n,
++      parameters: 100n,
++    };
++    expect(registration.displayName).toBe('Arcane Battle');
++    expect(registration.describeHandProposal(proposal)).toBe('Stake 100 mojos each');
++    expect(() => registration.describeHandProposal({ ...proposal, parameters: null })).toThrow(
++      'invalid',
++    );
++  });
++});
++
++describe('useBattleHand', () => {
++  let renderer: ReactTestRenderer | null = null;
++  afterEach(() => {
++    act(() => renderer?.unmount());
++    renderer = null;
++  });
++
++  function mount(view: GameMountView<BattleHand>) {
++    let hook: ReturnType<typeof useBattleHand> | null = null;
++    function Harness() {
++      hook = useBattleHand(view);
++      return null;
++    }
++    act(() => {
++      renderer = create(React.createElement(Harness));
++    });
++    return () => hook!;
++  }
++
++  function liveView(hand: BattleHand, port: LiveGamePort): GameMountView<BattleHand> {
++    return { frozen: false, hand, port, appendGameLog: jest.fn() };
++  }
++
++  it('sends a move as one byte, then saves the state', () => {
++    const dispatch = jest.fn<ReturnType<LiveGamePort['dispatch']>, [unknown]>();
++    const hand = newHand(true);
++    const hook = mount(liveView(hand, { isChannelReady: () => true, dispatch }));
++    act(() => hook().playMove(SCRATCH));
++
++    expect(dispatch.mock.calls.map(([intent]) => (intent as { type: string }).type)).toEqual([
++      'make-move',
++      'state-changed',
++    ]);
++    const move = dispatch.mock.calls[0]![0] as { memberIndex: number; readable: Program };
++    expect(move.memberIndex).toBe(0);
++    // Scratch is the byte 0x00, not nil.
++    expect(Array.from(move.readable.atom)).toEqual([0]);
++    expect(Array.from(battleMoveReadable(SHIELD).atom)).toEqual([7]);
++    expect(hand.getState()).toMatchObject({ phase: 'wait-response', myMove: 0n });
++
++    // It isn't the local player's turn any more.
++    act(() => hook().playMove(EMBER));
++    expect(dispatch).toHaveBeenCalledTimes(2);
++  });
++
++  it('leaves the hand alone when the move is rejected or the channel is not ready', () => {
++    const hand = newHand(true);
++    const rejecting = jest.fn(() => ({ tag: 'bad_move', message: '' }));
++    const rejected = mount(liveView(hand, { isChannelReady: () => true, dispatch: rejecting }));
++    act(() => rejected().playMove(EMBER));
++    expect(rejecting).toHaveBeenCalledTimes(1);
++    expect(hand.getState().phase).toBe('commit');
++    act(() => renderer?.unmount());
++
++    const dispatch = jest.fn();
++    const waiting = mount(liveView(hand, { isChannelReady: () => false, dispatch }));
++    act(() => waiting().playMove(EMBER));
++    expect(dispatch).not.toHaveBeenCalled();
++  });
++
++  it('reveals by itself, once', () => {
++    const dispatch = jest.fn();
++    const hand = newHand(true);
++    hand.update((state) => battleAfterLocalMove(state, EMBER));
++    opponentMoved(hand, Program.fromBigInt(VINE));
++    expect(hand.getState().phase).toBe('reveal');
++
++    const view = liveView(hand, { isChannelReady: () => true, dispatch });
++    mount(view);
++    expect(dispatch.mock.calls.map(([intent]) => intent)).toEqual([
++      { type: 'make-move', memberIndex: 0, readable: null },
++      { type: 'state-changed' },
++    ]);
++    expect(hand.getState()).toMatchObject({
++      phase: 'wait-commit',
++      round: 2n,
++      myHp: 92n,
++      theirHp: 75n,
++    });
++
++    // A state that was saved after the reveal doesn't reveal again.
++    act(() => renderer?.unmount());
++    const restored = restoreBattleHand(hand.getState());
++    mount(liveView(restored, { isChannelReady: () => true, dispatch }));
++    expect(dispatch).toHaveBeenCalledTimes(2);
++  });
++
++  it('cannot move from a frozen mount', () => {
++    const hand = newHand(true);
++    const hook = mount({ frozen: true, hand });
++    expect(() => hook().playMove(EMBER)).toThrow('live game mount');
++    expect(hand.getState().phase).toBe('commit');
++  });
++});
+diff --git a/games/battle/ui/formatting.ts b/games/battle/ui/formatting.ts
+new file mode 100644
+index 00000000..48ed08b4
+--- /dev/null
++++ b/games/battle/ui/formatting.ts
+@@ -0,0 +1,18 @@
++const TRILLION = 1_000_000_000_000n;
++
++export function formatBattleAmount(mojos: bigint): string {
++  if (mojos < 1_000_000n) return `${mojos} MOJO`;
++  const whole = mojos / TRILLION;
++  const frac = mojos % TRILLION;
++  if (frac === 0n) return `${whole} XCH`;
++  return `${whole}.${frac.toString().padStart(12, '0').replace(/0+$/, '')} XCH`;
++}
++
++export function formatBattleMojos(mojos: bigint): string {
++  const abs = mojos < 0n ? -mojos : mojos;
++  if (abs < 100_000_000n) return `${mojos.toLocaleString()} mojos`;
++  const sign = mojos < 0n ? '-' : '';
++  const whole = abs / TRILLION;
++  const frac = (abs % TRILLION).toString().padStart(12, '0').slice(0, 4);
++  return `${sign}${whole.toLocaleString()}.${frac} XCH`;
++}
+diff --git a/games/battle/ui/handProposal.ts b/games/battle/ui/handProposal.ts
+new file mode 100644
+index 00000000..1d03fff8
+--- /dev/null
++++ b/games/battle/ui/handProposal.ts
+@@ -0,0 +1,33 @@
++import { type GamePackageRegistration, type ProposalParameterCodec } from '../../host';
++import {
++  createBattleHand,
++  restoreBattleHand,
++  type BattleHand,
++  type BattleHandState,
++} from './serialize';
++import { formatBattleMojos } from './formatting';
++
++/** The stake that each player puts in. */
++export type BattleFactoryParameters = bigint;
++
++export const battleProposalParameters: ProposalParameterCodec<BattleFactoryParameters> = {
++  decode: (value) => (typeof value === 'bigint' && value > 0n ? value : null),
++  encode: (value) => value,
++};
++
++const registration: GamePackageRegistration<BattleHandState, BattleHand, BattleFactoryParameters> =
++  {
++    displayName: 'Arcane Battle',
++    createHand: createBattleHand,
++    restoreHand: restoreBattleHand,
++    proposalParameters: battleProposalParameters,
++    describeHandProposal(handProposal) {
++      const stake = battleProposalParameters.decode(handProposal.parameters);
++      if (stake === null) {
++        throw new Error('Arcane Battle proposal parameters are invalid');
++      }
++      return `Stake ${formatBattleMojos(stake)} each`;
++    },
++  };
++
++export default registration;
+diff --git a/games/battle/ui/handProposalForm.tsx b/games/battle/ui/handProposalForm.tsx
+new file mode 100644
+index 00000000..c4eb1b29
+--- /dev/null
++++ b/games/battle/ui/handProposalForm.tsx
+@@ -0,0 +1,38 @@
++import { forwardRef, useImperativeHandle, useState } from 'react';
++import type { GameProposalFormHandle, HandProposalFormProps } from '../../host';
++import { AmountInput } from './AmountInput';
++import type { BattleFactoryParameters } from './handProposal';
++
++export const HandProposalForm = forwardRef<
++  GameProposalFormHandle<BattleFactoryParameters>,
++  HandProposalFormProps<BattleFactoryParameters>
++>(function HandProposalForm(
++  { disabled, maxPerHandMojos, defaultContribution, initialValues, onSubmit },
++  ref,
++) {
++  const [amount, setAmount] = useState(initialValues?.parameters ?? defaultContribution);
++  useImperativeHandle(ref, () => ({
++    getProposal: () =>
++      amount > 0n && (maxPerHandMojos === null || amount <= maxPerHandMojos)
++        ? { ok: true, parameters: amount }
++        : { ok: false, error: 'Enter a positive stake within the available reserve.' },
++  }));
++  return (
++    <AmountInput
++      valueMojos={amount}
++      onChange={setAmount}
++      maxMojos={maxPerHandMojos}
++      onUseMax={
++        maxPerHandMojos != null && maxPerHandMojos > 0n
++          ? () => setAmount(maxPerHandMojos)
++          : undefined
++      }
++      disabled={disabled}
++      label="Per-player stake"
++      exceedsLabel="Exceeds available reserve."
++      onKeyDown={(event) => {
++        if (event.key === 'Enter') onSubmit();
++      }}
++    />
++  );
++});
+diff --git a/games/battle/ui/play.tsx b/games/battle/ui/play.tsx
+new file mode 100644
+index 00000000..f2f30e77
+--- /dev/null
++++ b/games/battle/ui/play.tsx
+@@ -0,0 +1,11 @@
++import { lazy } from 'react';
++import { type GameMountRegistration } from '../../host';
++import type { BattleHand } from './serialize';
++
++const Battle = lazy(() => import('./Battle'));
++
++export const play: GameMountRegistration<BattleHand> = {
++  render(view) {
++    return <Battle view={view} />;
++  },
++};
+diff --git a/games/battle/ui/rules.ts b/games/battle/ui/rules.ts
+new file mode 100644
+index 00000000..4815f101
+--- /dev/null
++++ b/games/battle/ui/rules.ts
+@@ -0,0 +1,81 @@
++// The rules of Arcane Battle, as `puzzles/games/battle/rules.rue` has them. The validators are
++// the authority: this copy only draws what they already decided, and the tests compare the two
++// damage tables.
++
++export const BATTLE_MOVES = [
++  'Scratch',
++  'Ember',
++  'Bubble',
++  'Vine',
++  'Thunder',
++  'Shadow',
++  'Blizzard',
++  'Shield',
++] as const;
++
++export const BATTLE_MOVE_COUNT = BATTLE_MOVES.length;
++export const BATTLE_START_HP = 100n;
++export const BATTLE_MAX_ROUNDS = 20n;
++
++/** The damage of each move against each move, at `attacker * 8 + defender`. */
++export const BATTLE_DAMAGE_TABLE_HEX =
++  '0a080a080a080a00140a08190a0a19000f190a08140a08000f08140a0a0c1400120a190a0a0a0a00140a0a0c0a0a0a000f1908140a0a0a000000000000000000';
++
++const DAMAGE: readonly bigint[] = (BATTLE_DAMAGE_TABLE_HEX.match(/../g) ?? []).map((cell) =>
++  BigInt(parseInt(cell, 16)),
++);
++
++export function isBattleMove(move: unknown): move is bigint {
++  return typeof move === 'bigint' && move >= 0n && move < BigInt(BATTLE_MOVE_COUNT);
++}
++
++export function battleMoveName(move: bigint): string {
++  const name = BATTLE_MOVES[Number(move)];
++  if (!isBattleMove(move) || name === undefined) throw new Error(`Not a battle move: ${move}`);
++  return name;
++}
++
++export function battleDamage(attacker: bigint, defender: bigint): bigint {
++  if (!isBattleMove(attacker) || !isBattleMove(defender)) {
++    throw new Error(`Not battle moves: ${attacker}, ${defender}`);
++  }
++  return DAMAGE[Number(attacker) * BATTLE_MOVE_COUNT + Number(defender)]!;
++}
++
++export type BattleWinner = 'committer' | 'responder' | 'draw';
++
++export interface BattleRoundOutcome {
++  hpCommitter: bigint;
++  hpResponder: bigint;
++  /** Null while the battle goes on. */
++  winner: BattleWinner | null;
++}
++
++const dropHp = (hp: bigint, damage: bigint) => (damage > hp ? 0n : hp - damage);
++
++/** Resolves a round, given the HP of the fighters before it and their moves. */
++export function resolveBattleRound(
++  hpCommitter: bigint,
++  hpResponder: bigint,
++  round: bigint,
++  committerMove: bigint,
++  responderMove: bigint,
++): BattleRoundOutcome {
++  const newCommitter = dropHp(hpCommitter, battleDamage(responderMove, committerMove));
++  const newResponder = dropHp(hpResponder, battleDamage(committerMove, responderMove));
++  const committerDown = newCommitter === 0n;
++  const responderDown = newResponder === 0n;
++  let winner: BattleWinner | null = null;
++  if (committerDown && responderDown) winner = 'draw';
++  else if (committerDown) winner = 'responder';
++  else if (responderDown) winner = 'committer';
++  else if (round >= BATTLE_MAX_ROUNDS) {
++    winner =
++      newResponder > newCommitter
++        ? 'responder'
++        : newCommitter > newResponder
++          ? 'committer'
++          : 'draw';
++  }
++  return { hpCommitter: newCommitter, hpResponder: newResponder, winner };
++}
+diff --git a/games/battle/ui/serialize.ts b/games/battle/ui/serialize.ts
+new file mode 100644
+index 00000000..719af5c3
+--- /dev/null
++++ b/games/battle/ui/serialize.ts
+@@ -0,0 +1,269 @@
++import { Program } from 'clvm-lib';
++import {
++  isSettlementOutcome,
++  type GameHand,
++  type GameHandInitialization,
++  type GameUpdate,
++  type SettlementOutcome,
++} from '../../host';
++import {
++  BATTLE_MAX_ROUNDS,
++  BATTLE_START_HP,
++  isBattleMove,
++  resolveBattleRound,
++  type BattleWinner,
++} from './rules';
++
++/**
++ * Where the local player is in the handler cycle:
++ *
++ *     commit -> wait-response -> reveal -> wait-commit -> respond -> wait-reveal -> commit
++ *
++ * The local player moves in `commit`, `reveal` and `respond`. The reveal needs no input, so the
++ * mount sends it.
++ */
++export const BATTLE_PHASES = [
++  'commit',
++  'wait-response',
++  'reveal',
++  'wait-commit',
++  'respond',
++  'wait-reveal',
++  'ended',
++] as const;
++export type BattlePhase = (typeof BATTLE_PHASES)[number];
++
++export type BattleResult = 'win' | 'lose' | 'draw';
++
++export interface BattleRound {
++  round: bigint;
++  myMove: bigint;
++  theirMove: bigint;
++  myHp: bigint;
++  theirHp: bigint;
++}
++
++export interface BattleHandState {
++  perPlayerStake: bigint;
++  phase: BattlePhase;
++  round: bigint;
++  myHp: bigint;
++  theirHp: bigint;
++  /** The local player's move of this round, once made. */
++  myMove: bigint | null;
++  /** The opponent's response of this round, which the committer sees before revealing. */
++  theirMove: bigint | null;
++  /** The resolved rounds, oldest first. */
++  rounds: BattleRound[];
++  /** Null until the rules end the battle. It stays null if the hand ends another way. */
++  result: BattleResult | null;
++  settlementOutcome: SettlementOutcome | null;
++}
++
++export interface BattleHand extends GameHand<BattleHandState> {
++  update(reducer: (state: BattleHandState) => BattleHandState): void;
++}
++
++export function isBattleTurn(phase: BattlePhase): boolean {
++  return phase === 'commit' || phase === 'reveal' || phase === 'respond';
++}
++
++const isHp = (value: unknown): value is bigint =>
++  typeof value === 'bigint' && value >= 0n && value <= BATTLE_START_HP;
++const isNullableMove = (value: unknown): value is bigint | null =>
++  value === null || isBattleMove(value);
++
++function isBattleRound(value: unknown): value is BattleRound {
++  if (typeof value !== 'object' || value === null) return false;
++  const round = value as Partial<BattleRound>;
++  return (
++    typeof round.round === 'bigint' &&
++    round.round >= 1n &&
++    round.round <= BATTLE_MAX_ROUNDS &&
++    isBattleMove(round.myMove) &&
++    isBattleMove(round.theirMove) &&
++    isHp(round.myHp) &&
++    isHp(round.theirHp)
++  );
++}
++
++export function isBattleHandState(value: unknown): value is BattleHandState {
++  if (typeof value !== 'object' || value === null) return false;
++  const state = value as Partial<BattleHandState>;
++  if (
++    typeof state.perPlayerStake !== 'bigint' ||
++    state.perPlayerStake <= 0n ||
++    typeof state.phase !== 'string' ||
++    !(BATTLE_PHASES as readonly string[]).includes(state.phase) ||
++    typeof state.round !== 'bigint' ||
++    state.round < 1n ||
++    state.round > BATTLE_MAX_ROUNDS ||
++    !isHp(state.myHp) ||
++    !isHp(state.theirHp) ||
++    !isNullableMove(state.myMove) ||
++    !isNullableMove(state.theirMove) ||
++    !Array.isArray(state.rounds) ||
++    !state.rounds.every(isBattleRound) ||
++    !(state.result === null || ['win', 'lose', 'draw'].includes(state.result as string)) ||
++    !(state.settlementOutcome === null || isSettlementOutcome(state.settlementOutcome))
++  ) {
++    return false;
++  }
++  // The moves that each phase has made so far in its round.
++  const needsMine = ['wait-response', 'reveal', 'wait-reveal'].includes(state.phase);
++  const needsTheirs = state.phase === 'reveal';
++  if (state.phase !== 'ended') {
++    if ((state.myMove !== null) !== needsMine || (state.theirMove !== null) !== needsTheirs) {
++      return false;
++    }
++    if (state.result !== null || state.settlementOutcome !== null) return false;
++    if (state.rounds.length !== Number(state.round) - 1) return false;
++  }
++  return true;
++}
++
++function resultFor(winner: BattleWinner, iCommitted: boolean): BattleResult {
++  if (winner === 'draw') return 'draw';
++  return (winner === 'committer') === iCommitted ? 'win' : 'lose';
++}
++
++/** Resolves the round that both moves of the state belong to. */
++function resolved(
++  state: BattleHandState,
++  myMove: bigint,
++  theirMove: bigint,
++  iCommitted: boolean,
++): BattleHandState {
++  const outcome = iCommitted
++    ? resolveBattleRound(state.myHp, state.theirHp, state.round, myMove, theirMove)
++    : resolveBattleRound(state.theirHp, state.myHp, state.round, theirMove, myMove);
++  const myHp = iCommitted ? outcome.hpCommitter : outcome.hpResponder;
++  const theirHp = iCommitted ? outcome.hpResponder : outcome.hpCommitter;
++  const rounds = [...state.rounds, { round: state.round, myMove, theirMove, myHp, theirHp }];
++  if (outcome.winner !== null) {
++    return {
++      ...state,
++      phase: 'ended',
++      myHp,
++      theirHp,
++      myMove: null,
++      theirMove: null,
++      rounds,
++      result: resultFor(outcome.winner, iCommitted),
++    };
++  }
++  return {
++    ...state,
++    // The responder commits in the next round.
++    phase: iCommitted ? 'wait-commit' : 'commit',
++    round: state.round + 1n,
++    myHp,
++    theirHp,
++    myMove: null,
++    theirMove: null,
++    rounds,
++  };
++}
++
++/** The local player commits to a move, or responds with one. */
++export function battleAfterLocalMove(state: BattleHandState, move: bigint): BattleHandState {
++  if (!isBattleMove(move)) throw new Error(`Not a battle move: ${move}`);
++  if (state.phase === 'commit') return { ...state, phase: 'wait-response', myMove: move };
++  if (state.phase === 'respond') return { ...state, phase: 'wait-reveal', myMove: move };
++  throw new Error(`Arcane Battle can't take a move while in ${state.phase}`);
++}
++
++/** The local player reveals, which resolves the round. */
++export function battleAfterReveal(state: BattleHandState): BattleHandState {
++  if (state.phase !== 'reveal' || state.myMove === null || state.theirMove === null) {
++    throw new Error(`Arcane Battle can't reveal while in ${state.phase}`);
++  }
++  return resolved(state, state.myMove, state.theirMove, true);
++}
++
++function moveFromReadable(readable: Program): bigint {
++  if (!readable.isAtom)
++    throw new Error('Arcane Battle handler returned a readable that is no move');
++  const move = readable.toBigInt();
++  if (!isBattleMove(move)) throw new Error(`Arcane Battle handler returned the move ${move}`);
++  return move;
++}
++
++export function reduceBattleHandState(state: BattleHandState, update: GameUpdate): BattleHandState {
++  if (update.memberIndex !== 0) {
++    throw new Error(`Arcane Battle has one game, not a member ${update.memberIndex}`);
++  }
++  switch (update.type) {
++    case 'hand-ended':
++      return {
++        ...state,
++        phase: 'ended',
++        myMove: null,
++        theirMove: null,
++        settlementOutcome: update.outcome,
++      };
++    case 'move-rejected':
++      return state;
++    case 'message-readable':
++      throw new Error('Arcane Battle does not support handler message readables');
++    case 'move-readable':
++      switch (state.phase) {
++        case 'wait-commit':
++          if (!update.readable.isNull) {
++            throw new Error('Arcane Battle handler returned a readable for a commitment');
++          }
++          return { ...state, phase: 'respond' };
++        case 'wait-response':
++          return { ...state, phase: 'reveal', theirMove: moveFromReadable(update.readable) };
++        case 'wait-reveal':
++          if (state.myMove === null) throw new Error('Arcane Battle lost its response');
++          return resolved(state, state.myMove, moveFromReadable(update.readable), false);
++        default:
++          throw new Error(`Arcane Battle got an opponent move while in ${state.phase}`);
++      }
++  }
++}
++
++function battleHandFromState(initial: BattleHandState): BattleHand {
++  let state = initial;
++  return {
++    getState: () => state,
++    receive(update) {
++      state = reduceBattleHandState(state, update);
++    },
++    update(reducer) {
++      state = reducer(state);
++    },
++  };
++}
++
++export function createBattleHand(init: GameHandInitialization): BattleHand {
++  if (init.members.length !== 1) throw new Error('Arcane Battle requires one game');
++  const member = init.members[0]!;
++  if (
++    member.playerAContribution <= 0n ||
++    member.playerAContribution !== member.playerBContribution ||
++    member.readableParameters.toBigInt() !== member.playerAContribution
++  ) {
++    throw new Error('Arcane Battle requires equal positive contributions');
++  }
++  return battleHandFromState({
++    perPlayerStake: member.playerAContribution,
++    phase: member.ourTurn ? 'commit' : 'wait-commit',
++    round: 1n,
++    myHp: BATTLE_START_HP,
++    theirHp: BATTLE_START_HP,
++    myMove: null,
++    theirMove: null,
++    rounds: [],
++    result: null,
++    settlementOutcome: null,
++  });
++}
++
++export function restoreBattleHand(savedState: unknown): BattleHand {
++  if (!isBattleHandState(savedState)) {
++    throw new Error('Cannot restore Arcane Battle hand: saved state is invalid');
++  }
++  return battleHandFromState(savedState);
++}
+diff --git a/games/battle/ui/useBattleHand.ts b/games/battle/ui/useBattleHand.ts
+new file mode 100644
+index 00000000..0d310f45
+--- /dev/null
++++ b/games/battle/ui/useBattleHand.ts
+@@ -0,0 +1,65 @@
++import { useCallback, useEffect, useRef } from 'react';
++import { Program } from 'clvm-lib';
++import { requireLiveGameMount, type GameMountView } from '../../host';
++import { isBattleMove } from './rules';
++import {
++  battleAfterLocalMove,
++  battleAfterReveal,
++  type BattleHand,
++  type BattleHandState,
++} from './serialize';
++
++export interface UseBattleHandResult {
++  state: BattleHandState;
++  /** Commits to the move, or responds with it, when it's the local player's turn to pick one. */
++  playMove(move: bigint): void;
++}
++
++/** A move as the one byte that the handlers take, so that Scratch is 0x00 rather than nil. */
++export function battleMoveReadable(move: bigint): Program {
++  if (!isBattleMove(move)) throw new Error(`Not a battle move: ${move}`);
++  return Program.fromBytes(new Uint8Array([Number(move)]));
++}
++
++export function useBattleHand(view: GameMountView<BattleHand>): UseBattleHandResult {
++  const state = view.hand.getState();
++  const viewRef = useRef(view);
++  const revealedRef = useRef<string | null>(null);
++  viewRef.current = view;
++
++  const commitMove = useCallback(
++    (reducer: (current: BattleHandState) => BattleHandState, readable: Program | null): void => {
++      const live = requireLiveGameMount(viewRef.current);
++      const rejected = live.port.dispatch({ type: 'make-move', memberIndex: 0, readable });
++      if (rejected) return;
++      live.hand.update(reducer);
++      live.port.dispatch({ type: 'state-changed' });
++    },
++    [],
++  );
++
++  const playMove = useCallback(
++    (move: bigint) => {
++      const live = requireLiveGameMount(viewRef.current);
++      if (!live.port.isChannelReady()) return;
++      const phase = live.hand.getState().phase;
++      if (phase !== 'commit' && phase !== 'respond') return;
++      commitMove((current) => battleAfterLocalMove(current, move), battleMoveReadable(move));
++    },
++    [commitMove],
++  );
++
++  // The reveal needs no input. A restored state that is still in `reveal` sends it again, and one
++  // that Rust already took the reveal from has moved on.
++  useEffect(() => {
++    if (view.frozen || state.phase !== 'reveal') return;
++    const live = requireLiveGameMount(viewRef.current);
++    if (!live.port.isChannelReady()) return;
++    const key = `reveal:${state.round}`;
++    if (revealedRef.current === key) return;
++    revealedRef.current = key;
++    commitMove(battleAfterReveal, null);
++  }, [view, state.phase, state.round, commitMove]);
++
++  return { state, playMove };
++}
+diff --git a/games/registry.json b/games/registry.json
+index 984a2320..d218861d 100644
+--- a/games/registry.json
++++ b/games/registry.json
+@@ -1,4 +1,4 @@
+ {
+-  "production": ["calpoker", "spacepoker", "krunk"],
++  "production": ["calpoker", "spacepoker", "krunk", "battle"],
+   "test": ["debug"]
+ }
+diff --git a/puzzles/games/battle/factory.rue b/puzzles/games/battle/factory.rue
+new file mode 100644
+index 00000000..fbb87f9a
+--- /dev/null
++++ b/puzzles/games/battle/factory.rue
+@@ -0,0 +1,57 @@
++import handlers::*;
++import onchain::{commit, respond, reveal};
++import project::games::types::*;
++import rules::*;
++import state::*;
++
++type BattleFactoryResult = FactoryResult<BattleState, Int, BattleMyTurn, BattleTheirTurn>;
++
++// The game parameters are the stake that each player puts in.
++struct FactoryArgs {
++    proposer_reserve: Int,
++    accepter_reserve: Int,
++    requested_stake: Int,
++}
++
++// Creates an Arcane Battle, where each player contributes the requested stake, and the proposer
++// commits first.
++fn main(...args: FactoryArgs) -> BattleFactoryResult {
++    let { proposer_reserve, accepter_reserve, requested_stake } = args;
++    assert requested_stake > 0;
++    assert deep_equal(args, [proposer_reserve, accepter_reserve, requested_stake]);
++
++    let proposer_short = requested_stake > proposer_reserve;
++    let accepter_short = requested_stake > accepter_reserve;
++    if proposer_short || accepter_short {
++        return FactoryShort { proposer_short, accepter_short };
++    }
++
++    FactorySuccess::<BattleState, Int, BattleMyTurn, BattleTheirTurn> {
++        records: [
++            GameRecord::<BattleState, Int, BattleMyTurn, BattleTheirTurn> {
++                proposer_contribution: requested_stake,
++                accepter_contribution: requested_stake,
++                proposer_goes_first: true,
++                initial_move: nil,
++                initial_max_move_size: 32,
++                initial_state: BattleState {
++                    hp_mover: START_HP,
++                    hp_waiter: START_HP,
++                    round: 1,
++                    commit: nil,
++                    pending_move: nil,
++                    commit_hash: const { tree_hash(commit::main) },
++                },
++                initial_mover_share: 0,
++                my_turn_handler: battle_commit,
++                their_turn_handler: battle_wait_commit,
++                validation_programs: [
++                    as_validator(commit::main),
++                    as_validator(respond::main),
++                    as_validator(reveal::main),
++                ],
++                readable_parameters: requested_stake,
++            },
++        ],
++    }
++}
+diff --git a/puzzles/games/battle/factory_probe.rue b/puzzles/games/battle/factory_probe.rue
+new file mode 100644
+index 00000000..675769c0
+--- /dev/null
++++ b/puzzles/games/battle/factory_probe.rue
+@@ -0,0 +1,4 @@
++// The arguments of a representative call of the factory: both reserves, and the stake.
++fn main() -> List<Int> {
++    [1, 1, 1]
++}
+diff --git a/puzzles/games/battle/handlers.rue b/puzzles/games/battle/handlers.rue
+new file mode 100644
+index 00000000..7249e831
+--- /dev/null
++++ b/puzzles/games/battle/handlers.rue
+@@ -0,0 +1,132 @@
++// The handlers of the two players, which are the same for both. The player who commits waits for
++// the response, reveals, and then responds in the next round:
++//
++//     commit -> wait_response -> reveal -> wait_commit -> respond -> wait_reveal -> commit
++//
++// The proposer starts at `battle_commit`, and the accepter at `battle_wait_commit`.
++
++import project::games::types::*;
++import rules::*;
++import state::*;
++
++// The local move is a move as one byte, or anything for a reveal, which needs no input.
++export type BattleMyTurn = MyTurnHandler<Bytes, BattleStates, BattleMyTurnMove | MoveRejection>;
++export type BattleTheirTurn = TheirTurnHandler<BattleStates, BattleStates, BattleTheirTurnMove>;
++type BattleMyTurnMove = MyTurnMove<BattleTheirTurn | nil, Never>;
++
++// What a player sees of the opponent's move: zero for a commitment, and otherwise the opponent's
++// move as an integer. The validators reject every illegal move without evidence.
++type BattleTheirTurnMove = TheirTurnMove<Int, Bytes, TheirTurnNext<BattleMyTurn>>;
++
++fn bad_move(local_move: Bytes) -> MoveRejection {
++    MoveRejection { tag: "bad_move", message: local_move }
++}
++
++// Commits to a move, with a salt from the entropy.
++export fn battle_commit(
++    local_move: Bytes,
++    _amount: Int,
++    _state: BattleStates,
++    _mover_share: Int,
++    entropy: Bytes32,
++) -> BattleMyTurnMove | MoveRejection {
++    if !is_move(local_move) {
++        return bad_move(local_move);
++    }
++    let reveal = entropy[..16] + local_move;
++    BattleMyTurnMove {
++        label: "battle_commit",
++        game_move: sha256(reveal),
++        mover_share: 0,
++        their_turn_handler: wait_response(reveal),
++    }
++}
++
++// The committer reads the response.
++fn wait_response(reveal: Bytes) -> BattleTheirTurn {
++    fn(_amount, _pre_state, _state, response, _validation_program_hash, _mover_share) => {
++        BattleTheirTurnMove {
++            readable: (response as Int) + 0,
++            evidence: nil,
++            next: [battle_reveal(reveal)],
++        }
++    }
++}
++
++// The committer reveals, which resolves the round. The state is the one after the response, with
++// the committer as its mover.
++fn battle_reveal(reveal: Bytes) -> BattleMyTurn {
++    fn(_local_move, amount, state, _mover_share, _entropy) => {
++        assert state is BattleState;
++        let outcome = resolve_round(
++            state.hp_mover,
++            state.hp_waiter,
++            state.round,
++            reveal[16..17],
++            state.pending_move,
++            amount,
++        );
++        BattleMyTurnMove {
++            label: "battle_reveal",
++            game_move: reveal,
++            mover_share: outcome.responder_share,
++            their_turn_handler: if outcome.ended {
++                nil
++            } else {
++                battle_wait_commit
++            },
++        }
++    }
++}
++
++// The responder waits for the commitment.
++export fn battle_wait_commit(
++    _amount: Int,
++    _pre_state: BattleStates,
++    _state: BattleStates,
++    _move: Bytes,
++    _validation_program_hash: Bytes32,
++    _mover_share: Int,
++) -> BattleTheirTurnMove {
++    BattleTheirTurnMove { readable: 0, evidence: nil, next: [battle_respond] }
++}
++
++// The responder plays a move in the clear.
++fn battle_respond(
++    local_move: Bytes,
++    _amount: Int,
++    _state: BattleStates,
++    _mover_share: Int,
++    _entropy: Bytes32,
++) -> BattleMyTurnMove | MoveRejection {
++    if !is_move(local_move) {
++        return bad_move(local_move);
++    }
++    BattleMyTurnMove {
++        label: "battle_respond",
++        game_move: local_move,
++        mover_share: 0,
++        their_turn_handler: wait_reveal,
++    }
++}
++
++// The responder reads the reveal. The state after it is nil if the battle ended, and otherwise
++// the responder commits in the next round.
++fn wait_reveal(
++    _amount: Int,
++    _pre_state: BattleStates,
++    state: BattleStates,
++    move: Bytes,
++    _validation_program_hash: Bytes32,
++    _mover_share: Int,
++) -> BattleTheirTurnMove {
++    BattleTheirTurnMove {
++        readable: (move[16..17] as Int) + 0,
++        evidence: nil,
++        next: if state is nil {
++            [nil]
++        } else {
++            [battle_commit]
++        },
++    }
++}
+diff --git a/puzzles/games/battle/onchain/commit.rue b/puzzles/games/battle/onchain/commit.rue
+new file mode 100644
+index 00000000..9276038e
+--- /dev/null
++++ b/puzzles/games/battle/onchain/commit.rue
+@@ -0,0 +1,32 @@
++import project::referee::types::*;
++import respond;
++import super::state::*;
++
++// The responder challenging the commitment, which is `sha256(salt + move)`. Nobody settles by
++// committing, so the mover share must be zero, and a battle with a fighter at zero HP has ended.
++export fn main(
++    _validator_hash: Bytes32,
++    params: RefereeParameters,
++    move: ValidatorMove<BattleState, nil>,
++    ..._payout: Bytes32 | nil,
++) -> ValidatorResult<BattleState> | nil {
++    let { last_move, mover_share } = params.turn;
++    let commit = last_move.game_move;
++    let { hp_mover, hp_waiter, round, commit_hash } = move.state;
++    if !(commit is Bytes32) | (mover_share != 0) | !(hp_mover > 0) | !(hp_waiter > 0) {
++        return nil;
++    }
++
++    validator_transition(
++        const { tree_hash(respond::main) },
++        BattleState {
++            hp_mover: hp_waiter,
++            hp_waiter: hp_mover,
++            round,
++            commit,
++            pending_move: nil,
++            commit_hash,
++        },
++        1,
++    )
++}
+diff --git a/puzzles/games/battle/onchain/respond.rue b/puzzles/games/battle/onchain/respond.rue
+new file mode 100644
+index 00000000..cbb3b75a
+--- /dev/null
++++ b/puzzles/games/battle/onchain/respond.rue
+@@ -0,0 +1,33 @@
++import project::referee::types::*;
++import reveal;
++import super::rules::*;
++import super::state::*;
++
++// The committer challenging the response, which is a move in the clear. There must be a
++// commitment to respond to, and nobody settles in the middle of a round.
++export fn main(
++    _validator_hash: Bytes32,
++    params: RefereeParameters,
++    move: ValidatorMove<BattleState, nil>,
++    ..._payout: Bytes32 | nil,
++) -> ValidatorResult<BattleState> | nil {
++    let { last_move, mover_share } = params.turn;
++    let response = last_move.game_move;
++    let { hp_mover, hp_waiter, round, commit, commit_hash } = move.state;
++    if !is_move(response) | (mover_share != 0) | !(commit is Bytes32) {
++        return nil;
++    }
++
++    validator_transition(
++        const { tree_hash(reveal::main) },
++        BattleState {
++            hp_mover: hp_waiter,
++            hp_waiter: hp_mover,
++            round,
++            commit,
++            pending_move: response,
++            commit_hash,
++        },
++        17,
++    )
++}
+diff --git a/puzzles/games/battle/onchain/reveal.rue b/puzzles/games/battle/onchain/reveal.rue
+new file mode 100644
+index 00000000..02c8a1c4
+--- /dev/null
++++ b/puzzles/games/battle/onchain/reveal.rue
+@@ -0,0 +1,54 @@
++import project::referee::types::*;
++import super::rules::*;
++import super::state::*;
++
++// The responder challenging the reveal, which is `salt + move` and resolves the round. The state
++// has the committer as its mover. The reveal must open the commitment, and its mover share must
++// be what the rules give the responder, which stops the committer claiming a win that they don't
++// have. The response in the state is checked again, as it's an index into the damage table.
++export fn main(
++    _validator_hash: Bytes32,
++    params: RefereeParameters,
++    move: ValidatorMove<BattleState, nil>,
++    ..._payout: Bytes32 | nil,
++) -> ValidatorResult<BattleState | nil> | nil {
++    let { last_move, mover_share } = params.turn;
++    let reveal = last_move.game_move;
++    let { hp_mover, hp_waiter, round, commit, pending_move, commit_hash } = move.state;
++    if (reveal.length != 17) || (commit != sha256(reveal)) {
++        return nil;
++    }
++    let committer_move = reveal[16..17];
++    if !is_move(committer_move) || !is_move(pending_move) {
++        return nil;
++    }
++
++    let outcome = resolve_round(
++        hp_mover,
++        hp_waiter,
++        round,
++        committer_move,
++        pending_move,
++        params.coin.amount,
++    );
++    if mover_share != outcome.responder_share {
++        return nil;
++    }
++    if outcome.ended {
++        return validator_transition(nil, nil, 0);
++    }
++
++    // The responder commits in the next round.
++    validator_transition(
++        commit_hash,
++        BattleState {
++            hp_mover: outcome.hp_responder,
++            hp_waiter: outcome.hp_committer,
++            round: round + 1,
++            commit: nil,
++            pending_move: nil,
++            commit_hash,
++        },
++        32,
++    )
++}
+diff --git a/puzzles/games/battle/rules.rue b/puzzles/games/battle/rules.rue
+new file mode 100644
+index 00000000..15d38f31
+--- /dev/null
++++ b/puzzles/games/battle/rules.rue
+@@ -0,0 +1,107 @@
++// The rules of Arcane Battle that both the validators and the handlers use.
++//
++// A round is three moves. The committer publishes `sha256(salt + move)`, the responder plays a
++// move in the clear, and the committer reveals `salt + move`, which resolves the round. The
++// committer is bound before the responder shows anything, so the responder gives away nothing
++// that the committer can still use.
++//
++// A move is one byte, an index into the damage table:
++//
++//     0 SCRATCH   1 EMBER    2 BUBBLE     3 VINE
++//     4 THUNDER   5 SHADOW   6 BLIZZARD   7 SHIELD
++
++// The damage that each move deals against each move, one byte for each cell, at
++// `attacker * 8 + defender`. Every cell must stay below 0x80, as a byte from there on is a
++// negative integer, which would heal its target. `games/battle/ui/rules.ts` has the same table,
++// and the tests of both compare them.
++//
++//                SCR EMB BUB VIN THU SHA BLI SHI
++//     SCRATCH     10   8  10   8  10   8  10   0
++//     EMBER       20  10   8  25  10  10  25   0
++//     BUBBLE      15  25  10   8  20  10   8   0
++//     VINE        15   8  20  10  10  12  20   0
++//     THUNDER     18  10  25  10  10  10  10   0
++//     SHADOW      20  10  10  12  10  10  10   0
++//     BLIZZARD    15  25   8  20  10  10  10   0
++//     SHIELD       0   0   0   0   0   0   0   0
++const DAMAGE_TABLE: Bytes
++    = 0x0a080a080a080a00140a08190a0a19000f190a08140a08000f08140a0a0c1400120a190a0a0a0a00140a0a0c0a0a0a000f1908140a0a0a000000000000000000;
++
++// The HP that each fighter starts with.
++export const START_HP: Int = 100;
++
++// Two players who both pick SHIELD never lose HP, and the referee's timeout only punishes a player
++// who stops answering. So the battle ends after this many rounds: the fighter with more HP wins,
++// and equal HP is a draw.
++export const MAX_ROUNDS: Int = 20;
++
++// Whether the bytes are a move: exactly one byte, from 0x00 to 0x07. SCRATCH is the byte 0x00
++// rather than nil, so every move has the same length.
++export fn is_move(bytes: Bytes) -> Bool {
++    (bytes.length == 1) & !(0 > bytes as Int) & (8 > bytes as Int)
++}
++
++// The damage that the attacker's move deals against the defender's move. Both must be moves.
++fn damage_at(attacker: Bytes, defender: Bytes) -> Int {
++    let index = (attacker as Int) * 8 + (defender as Int);
++    (DAMAGE_TABLE[index..index + 1] as Int) + 0
++}
++
++// HP doesn't go below zero.
++inline fn drop_hp(hp: Int, damage: Int) -> Int {
++    if damage > hp {
++        0
++    } else {
++        hp - damage
++    }
++}
++
++// How a round resolves.
++export struct RoundOutcome {
++    hp_committer: Int,
++    hp_responder: Int,
++    ended: Bool,
++    // What the responder gets of the pot, if the battle ended. It's the mover share of the reveal,
++    // as the coin that the reveal creates has the responder as its mover. If both fighters are
++    // knocked out, or have equal HP after the last round, they split the pot.
++    ...responder_share: Int,
++}
++
++// Resolves a round, given the HP of the fighters before it and their moves, which must be moves.
++export fn resolve_round(
++    hp_committer: Int,
++    hp_responder: Int,
++    round: Int,
++    committer_move: Bytes,
++    responder_move: Bytes,
++    amount: Int,
++) -> RoundOutcome {
++    let new_hp_committer = drop_hp(hp_committer, damage_at(responder_move, committer_move));
++    let new_hp_responder = drop_hp(hp_responder, damage_at(committer_move, responder_move));
++    let committer_down = new_hp_committer == 0;
++    let responder_down = new_hp_responder == 0;
++    let last_round = round >= MAX_ROUNDS;
++    let responder_share = if committer_down && responder_down {
++        amount / 2
++    } else if committer_down {
++        amount
++    } else if responder_down {
++        0
++    } else if last_round {
++        if new_hp_responder > new_hp_committer {
++            amount
++        } else if new_hp_committer > new_hp_responder {
++            0
++        } else {
++            amount / 2
++        }
++    } else {
++        0
++    };
++    RoundOutcome {
++        hp_committer: new_hp_committer,
++        hp_responder: new_hp_responder,
++        ended: committer_down || responder_down || last_round,
++        responder_share,
++    }
++}
+diff --git a/puzzles/games/battle/state.rue b/puzzles/games/battle/state.rue
+new file mode 100644
+index 00000000..b7ad7560
+--- /dev/null
++++ b/puzzles/games/battle/state.rue
+@@ -0,0 +1,23 @@
++// The state of the Arcane Battle validators.
++//
++// Every field is relative to the mover of the coin that carries the state. The referee swaps the
++// mover and the waiter on every move, and a round is three moves, so labels like "player 1" would
++// drift out of phase with the coin on every round. Each validator swaps the HP pair as it hands
++// the state over instead.
++export struct BattleState {
++    hp_mover: Int,
++    hp_waiter: Int,
++    // Counts from 1.
++    round: Int,
++    // The committer's `sha256(salt + move)`, or nil before the commitment of this round.
++    commit: Bytes,
++    // The responder's move, or nil before the response of this round.
++    pending_move: Bytes,
++    // The hash of the commit validator, which the reveal validator transitions to. The commit
++    // validator imports the respond validator, which imports the reveal validator, so the reveal
++    // validator can't import the commit validator.
++    ...commit_hash: Bytes32,
++}
++
++// The states that the handlers see: nil is the state after the reveal that ends the battle.
++export type BattleStates = BattleState | nil;
+diff --git a/src/clvm_execution.rs b/src/clvm_execution.rs
+index d5d462e2..81c7de20 100644
+--- a/src/clvm_execution.rs
++++ b/src/clvm_execution.rs
+@@ -454,7 +454,7 @@ mod tests {
+     #[test]
+     fn production_factory_metadata_covers_returned_handlers_and_validators() {
+         use chialisp::compiler::debug_metadata::{DebugMetadata, FrameMatch};
+-        for key in ["calpoker", "spacepoker", "krunk"] {
++        for key in ["calpoker", "spacepoker", "krunk", "battle"] {
+             let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+             let path = root.join(format!("games/{key}/clsp/factory_prepared"));
+             let metadata = DebugMetadata::decode(

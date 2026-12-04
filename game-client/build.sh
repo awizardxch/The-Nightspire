@@ -10,7 +10,7 @@
 #   .build/chia-gaming/deploy_hub/chia-gaming-hub-*.tgz      hub frontend + service
 set -euo pipefail
 
-COMMIT=76f0fb8c646e7030c43d2f0a89dd4743445c173b
+COMMIT=e2034533c9aa7ad9d455b967a42e682028dac8ae
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SRC="$HERE/.build/chia-gaming"
 

@@ -1,0 +1,129 @@
+From: awizardxch
+Subject: [PATCH] Our hub as the suggested hub; prefill the hub picker from ?hub=
+
+The suggested hub is hub.awizard.dev, so the client depends on no hub run by
+someone else. ?hub=<url> prefills the hub picker; it never connects on its
+own, because a hub renders its own page inside the player. Hubs under a path
+(the first version of this patch) are upstream now.
+---
+diff --git a/desktop/README.md b/desktop/README.md
+index 703d1570..ce955194 100644
+--- a/desktop/README.md
++++ b/desktop/README.md
+@@ -92,7 +92,7 @@ Optional JSON file at `<userData>/config.json`, where `<userData>` is
+ 
+ | Key                  | Default                                                                                                | Meaning                                                                 |
+ | -------------------- | ------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------- |
+-| `hubOrigins`         | `["https://hub.nokitlan.com"] (development also includes loopback hubs)`                                                   | Hub origins the app may load and connect to                             |
++| `hubOrigins`         | `["https://hub.awizard.dev"] (development also includes loopback hubs)`                                                   | Hub origins the app may load and connect to                             |
+ | `cloudWalletOrigins` | `["https://api.vault.chia.net", "https://vault.chia.net", "https://api.vault.chiatest.net", "https://vault.chiatest.net"]` | Cloud Wallet API and UI origins for GraphQL, browser sign-in and approval, and token requests |
+ 
+ Anything invalid is reported in an error dialog and the app exits rather than
+diff --git a/desktop/src/main/config.ts b/desktop/src/main/config.ts
+index 70b74bec..c59a3d7f 100644
+--- a/desktop/src/main/config.ts
++++ b/desktop/src/main/config.ts
+@@ -23,7 +23,7 @@ export type DesktopConfig = {
+ };
+ 
+ const DEFAULT_HUB_ORIGINS = [
+-  'https://hub.nokitlan.com',
++  'https://hub.awizard.dev',
+   ...(process.env.CHIA_GAMING_DESKTOP_DEV === '1'
+     ? ['http://localhost:3003', 'http://127.0.0.1:3003']
+     : []),
+diff --git a/front-end/src/components/HubPicker.tsx b/front-end/src/components/HubPicker.tsx
+index 536cbf4d..92cf579e 100644
+--- a/front-end/src/components/HubPicker.tsx
++++ b/front-end/src/components/HubPicker.tsx
+@@ -5,7 +5,7 @@ import { Button } from './ui/button';
+ import { Input } from './ui/input';
+ 
+ // Suggested hubs; the first one prefills the field.
+-const KNOWN_HUBS = ['https://hub.nokitlan.com'];
++const KNOWN_HUBS = ['https://hub.awizard.dev'];
+ 
+ export function parseHubUrl(raw: string): string | null {
+   const trimmed = raw.trim();
+diff --git a/front-end/src/components/Shell.tsx b/front-end/src/components/Shell.tsx
+index f73b4820..30126460 100644
+--- a/front-end/src/components/Shell.tsx
++++ b/front-end/src/components/Shell.tsx
+@@ -38,11 +38,21 @@ import WalletRecoveryNotice from './WalletRecoveryNotice';
+ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from './ui/collapsible';
+ import { ChevronDownIcon } from 'lucide-react';
+ 
+-import { HubPicker } from './HubPicker';
++import { HubPicker, parseHubUrl } from './HubPicker';
+ import { Input } from './ui/input';
+ import { Tabs, TabsList, TabsTrigger } from './ui/tabs';
+ import { ToggleGroup, ToggleGroupItem } from './ui/toggle-group';
+ 
++/**
++ * A hub suggested by the page that embeds or links to the player (`?hub=<url>`).
++ * It only prefills the hub picker. A link must never connect a player to a hub
++ * on its own, because a hub renders its own page inside the player.
++ */
++function suggestedHubUrl(): string | undefined {
++  const raw = new URLSearchParams(window.location.search).get('hub');
++  return (raw && parseHubUrl(raw)) || undefined;
++}
++
+ type TabId = 'wallet' | 'hub' | 'game' | 'history' | 'log';
+ 
+ function SessionBuyIn({
+@@ -1481,7 +1491,7 @@ const Shell = ({ application }: { application: ApplicationFrontend }) => {
+               <HubPicker
+                 onConnect={(origin) => dispatch({ type: 'hub-connect', origin })}
+                 connectionError={hubConnectionError}
+-                defaultHubUrl={lastHubUrl}
++                defaultHubUrl={suggestedHubUrl() ?? lastHubUrl}
+               />
+             )}
+           </div>
+diff --git a/front-end/src/lib/tests/hub_picker_ui.test.tsx b/front-end/src/lib/tests/hub_picker_ui.test.tsx
+index b7b4f64f..d5d48a5f 100644
+--- a/front-end/src/lib/tests/hub_picker_ui.test.tsx
++++ b/front-end/src/lib/tests/hub_picker_ui.test.tsx
+@@ -54,16 +54,16 @@ function renderPicker(defaultHubUrl?: string) {
+ }
+ 
+ describe('hub picker', () => {
+-  it('prefills hub.nokitlan.com and connects to it', () => {
++  it('prefills our hub and connects to it', () => {
+     const picker = renderPicker();
+ 
+-    expect(picker.input().props.value).toBe('https://hub.nokitlan.com');
++    expect(picker.input().props.value).toBe('https://hub.awizard.dev');
+ 
+     act(() => {
+       picker.connectButton().props.onClick();
+     });
+ 
+-    expect(picker.onConnect).toHaveBeenCalledWith('https://hub.nokitlan.com');
++    expect(picker.onConnect).toHaveBeenCalledWith('https://hub.awizard.dev');
+   });
+ 
+   it('requires a URL before connecting', () => {
+@@ -106,10 +106,10 @@ describe('hub picker', () => {
+     const picker = renderPicker();
+     picker.type('my-hub.test');
+ 
+-    picker.pressEnter('https://hub.nokitlan.com');
++    picker.pressEnter('https://hub.awizard.dev');
+ 
+     expect(picker.onConnect).toHaveBeenCalledTimes(1);
+-    expect(picker.onConnect).toHaveBeenCalledWith('https://hub.nokitlan.com');
++    expect(picker.onConnect).toHaveBeenCalledWith('https://hub.awizard.dev');
+   });
+ 
+   it('connects to a typed URL on Enter when no suggestion is highlighted', () => {
+@@ -126,7 +126,7 @@ describe('hub picker', () => {
+     const picker = renderPicker('https://my-hub.test');
+ 
+     expect(picker.input().props.value).toBe('https://my-hub.test');
+-    expect(picker.suggestions()).toEqual(['https://my-hub.test', 'https://hub.nokitlan.com']);
++    expect(picker.suggestions()).toEqual(['https://my-hub.test', 'https://hub.awizard.dev']);
+ 
+     act(() => {
+       picker.connectButton().props.onClick();
