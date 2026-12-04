@@ -14,7 +14,7 @@
 
 /** The chia-gaming revision our client build and our hub run. Both peers
  *  must agree, or the referee hashes differ and no channel can open. */
-export const CHIA_GAMING_COMMIT = '76f0fb8c646e7030c43d2f0a89dd4743445c173b';
+export const CHIA_GAMING_COMMIT = 'e2034533c9aa7ad9d455b967a42e682028dac8ae';
 
 export type GameStatus = 'live' | 'free_play';
 
@@ -28,12 +28,14 @@ export interface GameInfo {
   runs: 'client' | 'local';
 }
 
-// The three production games mirror upstream games/registry.json at
-// CHIA_GAMING_COMMIT. Descriptions follow the upstream README.
+// The production games mirror games/registry.json of our client build:
+// upstream's three at CHIA_GAMING_COMMIT (descriptions follow the upstream
+// README) plus Arcane Battle, which game-client/patches adds.
 export const GAMES: GameInfo[] = [
   { id: 'calpoker',   icon: '🃏', name: 'California Poker', blurb: 'Commit-reveal poker. Pick cards, swap, and settle the pot in a two-player state channel.', status: 'live', runs: 'client' },
   { id: 'spacepoker', icon: '🚀', name: 'Space Poker',      blurb: "Texas Hold'em-style poker over a two-player state channel.",                               status: 'live', runs: 'client' },
   { id: 'krunk',      icon: '🔤', name: 'Krunk',            blurb: 'Wordle-style paired word games, head to head.',                                             status: 'live', runs: 'client' },
+  { id: 'battle',     icon: '⚔️', name: 'Arcane Battle',    blurb: 'A duel of secret moves: lock one in, answer, reveal. Eight moves, 100 HP each, up to 20 rounds.',           status: 'live', runs: 'client' },
   { id: 'loveslots',  icon: '❤️‍🔥', name: 'Love Slots',     blurb: '20-line slots with Heart Lock, Moonlit Free Spins, Potion Pick and the Love Draw jackpots. Free credits, no wallet.', status: 'free_play', runs: 'local' },
 ];
 

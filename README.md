@@ -8,7 +8,7 @@
 
 The Nightspire is the BOW project: a **Discord Embedded Activity** (and web app) that serves as the BOW game hub.
 
-- **🎲 Games** — host or join two-player Chia state-channel games (California Poker, Space Poker, Krunk) on the Nightspire hub or any compatible chia-gaming hub, plus **Love Slots** in free play (free credits, no wallet; `src/components/LoveSlots.tsx`, game math in `src/lib/loveSlots.ts`, tested by `npm test` against the design's simulation). See [docs/GAME_HUB.md](docs/GAME_HUB.md).
+- **🎲 Games** — host or join two-player Chia state-channel games (California Poker, Space Poker, Krunk and our own Arcane Battle) on the Nightspire hub or any compatible chia-gaming hub, plus **Love Slots** in free play (free credits, no wallet; `src/components/LoveSlots.tsx`, game math in `src/lib/loveSlots.ts`, tested by `npm test` against the design's simulation). See [docs/GAME_HUB.md](docs/GAME_HUB.md).
 
 Games is the only tab. Battle of Wizards, Fighters, Wizard chat and Chellyz are not shown; their components stay in the repo.
 
@@ -98,7 +98,7 @@ npm run build
 
 ## Current State (October 30, 2026)
 
-- **Games tab (new):** game catalog, hub picker (built-in hubs from `VITE_GAME_HUBS`, plus hubs players add on the web), and the embedded chia-gaming client pinned to `76f0fb8c`. Checked in a browser against a stand-in client page; a real client build and hub deployment are next.
+- **Games tab (new):** game catalog, hub picker (built-in hubs from `VITE_GAME_HUBS`, plus hubs players add on the web), and the embedded chia-gaming client pinned to `e2034533`. Checked in a browser against a stand-in client page; a real client build and hub deployment are next.
 - **Battles paused:** the Battle tab is gone from the nav; `BattleTab.tsx` is kept.
 - **Superseded:** `src/lib/stateChannel.ts` and `src/lib/channelOpen.ts` predate upstream chia-gaming. The "channel open" there is a single-player spend back to self, not a 2-of-2 channel. New games use the chia-gaming client; Chellyz still uses the old flow until it is ported.
 

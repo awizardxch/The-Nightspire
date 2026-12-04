@@ -32,8 +32,7 @@ jobs:
   build:
     name: Build player app and hub
     runs-on: ubuntu-22.04
-    # The Chialisp step in cargo's build script alone takes ~20 minutes, and it
-    # reruns on every fresh checkout, so caching target/ would not skip it.
+    # A fresh checkout compiles the Rue puzzles, the WASM engine and both apps.
     timeout-minutes: 90
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
@@ -68,7 +67,7 @@ jobs:
           toolchain: stable
           targets: wasm32-unknown-unknown
 
-      # upstream tools/build-chialisp.sh needs xxd
+      # upstream's puzzle build scripts use xxd
       - name: Check xxd
         if: steps.tag.outputs.published != 'true'
         run: command -v xxd || (sudo apt-get update && sudo apt-get install -y xxd)
